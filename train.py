@@ -97,8 +97,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--model-count", type=int, default=1)
-    parser.add_argument("--hidden-size", type=int, default=192)
-    parser.add_argument("--encoder-dim", type=int, default=96)
+    parser.add_argument("--hidden-size", type=int, default=160)
+    parser.add_argument("--encoder-dim", type=int, default=80)
     parser.add_argument("--checkpoint-dir", default="checkpoints")
     parser.add_argument("--save-every", type=int, default=25)
     parser.add_argument("--live-preview-path", default="artifacts/live_preview.json")
@@ -319,6 +319,33 @@ def checkpoint_runtime_signature(checkpoint_path: Path) -> tuple[int, int]:
     )
 
 
+def load_checkpoint_schema(checkpoint_path: str | Path) -> dict[str, Any]:
+    checkpoint = torch.load(Path(checkpoint_path), map_location="cpu")
+    schema = checkpoint.get("schema") or {}
+    return schema if isinstance(schema, dict) else {}
+
+
+def discover_resume_reference_checkpoint(
+    args: argparse.Namespace,
+    *,
+    checkpoint_root: Path | None = None,
+) -> Path | None:
+    root = Path(args.checkpoint_dir) if checkpoint_root is None else checkpoint_root
+    if args.resume_checkpoint:
+        return Path(args.resume_checkpoint)
+    if not args.resume_latest:
+        return None
+    root_latest = latest_checkpoint_in_dir(root)
+    if root_latest is not None:
+        return root_latest
+    model_dirs = sorted(path for path in root.glob("model_*") if path.is_dir())
+    for model_dir in model_dirs:
+        model_latest = latest_checkpoint_in_dir(model_dir)
+        if model_latest is not None:
+            return model_latest
+    return None
+
+
 def choose_population_resume_paths(workers: list[PolicyWorker]) -> list[Path] | None:
     if not workers:
         return []
@@ -420,6 +447,19 @@ def update_champion_snapshot(
     return champion_snapshot
 
 
+def model_config_values_match(actual_value: Any, expected_value: Any) -> bool:
+    if isinstance(expected_value, str):
+        return str(actual_value) == expected_value
+    if isinstance(expected_value, bool):
+        return bool(actual_value) == expected_value
+    if isinstance(expected_value, int):
+        try:
+            return int(actual_value) == expected_value
+        except (TypeError, ValueError):
+            return False
+    return actual_value == expected_value
+
+
 def maybe_resume_checkpoint(
     resume_checkpoint: str | Path | None,
     policy: BoatPolicy,
@@ -449,7 +489,7 @@ def maybe_resume_checkpoint(
                 actual_value = checkpoint_config.get(key)
                 if actual_value is None:
                     continue
-                if int(actual_value) != int(expected_value):
+                if not model_config_values_match(actual_value, expected_value):
                     mismatches.append(f"model_config.{key}: checkpoint={actual_value}, current={expected_value}")
         if mismatches:
             raise RuntimeError(
@@ -578,6 +618,9 @@ def create_workers(
             action_dim=env.action_space,
             hidden_size=model_config["hidden_size"],
             encoder_dim=model_config["encoder_dim"],
+            architecture=model_config["architecture"],
+            transformer_layers=model_config["transformer_layers"],
+            transformer_heads=model_config["transformer_heads"],
         ).to(device)
         policy.prepare_for_device()
         optimizer, optimizer_name = create_optimizer(policy, args.learning_rate, device)
@@ -834,12 +877,16 @@ def main() -> None:
         every_updates=args.replay_every_updates,
         publish_url=None if not workbench_base_url else f"{workbench_base_url}/api/replay",
     )
-    model_config = resolve_model_config(
-        {
-            "hidden_size": args.hidden_size,
-            "encoder_dim": args.encoder_dim,
-        }
-    )
+    resume_reference_checkpoint = discover_resume_reference_checkpoint(args)
+    if resume_reference_checkpoint is not None:
+        model_config = checkpoint_model_config(load_checkpoint_schema(resume_reference_checkpoint))
+    else:
+        model_config = resolve_model_config(
+            {
+                "hidden_size": args.hidden_size,
+                "encoder_dim": args.encoder_dim,
+            }
+        )
     workers = create_workers(
         args=args,
         env=env,
@@ -887,6 +934,8 @@ def main() -> None:
     )
     if resumed_paths:
         print(f"resumed checkpoints={'; '.join(resumed_paths)} update={resume_update} total_steps={resumed_total_steps}")
+    if resume_reference_checkpoint is not None:
+        print(f"resolved model architecture from checkpoint={resume_reference_checkpoint} model_config={model_config}")
 
     config = PPOConfig(
         rollout_steps=resolved_rollout_steps,

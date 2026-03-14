@@ -29,6 +29,9 @@ def main() -> None:
         action_dim=int(schema["action_space"]),
         hidden_size=model_config["hidden_size"],
         encoder_dim=model_config["encoder_dim"],
+        architecture=model_config["architecture"],
+        transformer_layers=model_config["transformer_layers"],
+        transformer_heads=model_config["transformer_heads"],
     ).to(device)
     policy.load_state_dict(checkpoint["model_state_dict"])
     policy.prepare_for_device()

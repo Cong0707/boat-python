@@ -286,10 +286,10 @@ function syncTrainFormFromStatus() {
     dom.modelCountInput.value = Math.max(1, Number(lastOptions.model_count) || 1);
   }
   if (lastOptions.hidden_size !== undefined) {
-    dom.hiddenSizeInput.value = Math.max(64, Number(lastOptions.hidden_size) || 192);
+    dom.hiddenSizeInput.value = Math.max(64, Number(lastOptions.hidden_size) || 160);
   }
   if (lastOptions.encoder_dim !== undefined) {
-    dom.encoderDimInput.value = Math.max(32, Number(lastOptions.encoder_dim) || 96);
+    dom.encoderDimInput.value = Math.max(32, Number(lastOptions.encoder_dim) || 80);
   }
 }
 
@@ -343,8 +343,8 @@ function populateNetProfiles() {
 async function startTraining() {
   try {
     const modelCount = Math.max(1, Math.round(Common.toNumber(dom.modelCountInput.value, 1)));
-    const hiddenSize = Math.max(64, Math.round(Common.toNumber(dom.hiddenSizeInput.value, 192)));
-    const encoderDim = Math.max(32, Math.round(Common.toNumber(dom.encoderDimInput.value, 96)));
+    const hiddenSize = Math.max(64, Math.round(Common.toNumber(dom.hiddenSizeInput.value, 160)));
+    const encoderDim = Math.max(32, Math.round(Common.toNumber(dom.encoderDimInput.value, 80)));
     const simulatorBatchSize = Number(state.status && state.status.simulator ? state.status.simulator.batch_size : 0);
     if (simulatorBatchSize && modelCount > simulatorBatchSize) {
       throw new Error(`并行模型数 ${modelCount} 不能超过模拟器 batch_size ${simulatorBatchSize}`);

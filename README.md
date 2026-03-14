@@ -79,6 +79,12 @@ python .\workbench_server.py --host 127.0.0.1 --port 8765 --sim-host 127.0.0.1 -
 
 - 示例赛道 `examples/oval_track.json` 现在使用 `generated_layout + centerline` 生成长距离 S / I 串接冰道。
 - 冰道宽度按 `road_half_width = 7` 生成，实际可行驶宽度约 15 格。
+- `examples/oval_track.json` 现在作为“持续迭代主赛道”：
+  - 奖励权重已经从之前那种极端大数值拉回到更稳定的量级。
+  - 更适合连续比较不同模型版本，而不是让 checkpoint / goal reward 直接淹没其它奖励分量。
+- 新增 `examples/mixed_challenge_track.json` 作为“综合考验赛道”：
+  - 同时包含长直道、斜切线、连续转角、左右变向和末段发卡回头。
+  - 用来检查模型是否真的学会跟线，而不是只会记住单一 S 型赛道。
 - 船不能离开冰道。超出可行驶区域时，模拟器会按碰撞处理并卡住，不允许违反物理规律穿出去。
 
 当前奖励思路是：
@@ -170,8 +176,12 @@ python .\workbench_server.py --host 127.0.0.1 --port 8765 --sim-host 127.0.0.1 -
   - 如果 Java 端还是默认 `--batch-size 32`，那 `10` 个模型只是在切分这 `32` 个环境。
   - 如果你希望 10 个模型都各自拿到足够环境，Java 模拟器启动时要把 `--batch-size` 一起拉高。
   - Python 侧现在已经把实时预览改成按需构造并后台发布，`population` 也只发送地图预览真正需要的精简状态，固定卡顿会比旧版明显减轻。
-  - 当前默认模型宽度已经从 `256 / 128` 下调到 `192 / 96`，更适合多模型并行起步；如果你确认 GPU 仍有余量，再手动往上调。
-  - 当前策略主干已经从 `LSTM` 改成更轻的前馈头，PPO 阶段的卡顿会明显下降；这也意味着更早那批 LSTM checkpoint 不能继续复用。
+  - 当前默认模型已经升级为轻量 `CNN + Transformer` 混合编码器：
+    - 卷积分支负责提取局部冰道几何。
+    - 小型 token mixer 负责聚合 `8x8` 观测里的全局路线关系。
+    - 新训练默认宽度也下调到了 `160 / 80`，优先换取更高吞吐。
+  - 旧 checkpoint 会继续按老的 `conv_v1` 架构恢复，因此你仍然可以接着训当前模型，不会因为这次换主干而直接失效。
+  - 更早那批 LSTM checkpoint 仍然不能继续复用。
   - 当前默认 `ppo_epochs` 已经从 `4` 下调到 `2`，优先换取更短的优化停顿和更高的实时吞吐。
   - 当前 PPO 更新会先剔除“同组里已经结束、但还在等其他模型一起重开”的无效样本，再做前向和反向；并行模型越多，这条优化越重要。
   - 每轮 PPO update 结束后，训练器会选出最近表现最好的模型，把它的参数、优化器状态同步给其它模型，作为下一轮并行采样的共同起点；日志里的 `inherit_best=` 就是这一轮继承来源。
@@ -205,6 +215,8 @@ python .\workbench_server.py --host 127.0.0.1 --port 8765 --sim-host 127.0.0.1 -
 1. 在编辑器中创建或修改赛道。
 2. 打开训练页。
 3. 选择赛道来源和网络配置。
+   - 如果你是要持续迭代当前模型，优先用 `examples/oval_track.json`
+   - 如果你是要测试泛化和转向控制，切到 `examples/mixed_challenge_track.json`
 4. 设置训练更新数、checkpoint 目录、回放保存间隔。
 5. 点击“开始训练”。
 
@@ -270,8 +282,8 @@ python .\train.py `
   --host 127.0.0.1 `
   --port 45999 `
   --model-count 10 `
-  --hidden-size 192 `
-  --encoder-dim 96 `
+  --hidden-size 160 `
+  --encoder-dim 80 `
   --checkpoint-dir .\checkpoints `
   --workbench-url http://127.0.0.1:8765
 ```
