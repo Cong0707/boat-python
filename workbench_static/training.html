@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>冰船 AI 训练台</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body data-page="training">
+    <div class="page-shell">
+      <header class="topbar">
+        <div class="title-block">
+          <p class="eyebrow">Minecraft 冰船 AI</p>
+          <h1>训练工作台</h1>
+        </div>
+        <nav class="nav-links" aria-label="工作台页面">
+          <a href="/">编辑器</a>
+          <a href="/training.html" class="active">训练</a>
+          <a href="/interactive.html">交互调试</a>
+        </nav>
+        <div class="status-cluster">
+          <div class="status-pill" id="simulatorStatus">模拟器：未知</div>
+          <div class="status-pill" id="trainingStatus">训练：空闲</div>
+          <div class="status-pill" id="interactiveStatus">交互：空闲</div>
+        </div>
+      </header>
+
+      <main class="page-main training-layout">
+        <aside class="sidebar">
+          <section class="panel">
+            <h2>启动训练</h2>
+            <p class="notice-box">请先在 Java 工程中手动启动模拟器。`workbench_server.py` 现在只负责网页与 Python 训练端。</p>
+            <label for="trackSourceSelect">赛道来源</label>
+            <select id="trackSourceSelect"></select>
+            <div class="button-row">
+              <button id="refreshTracksButton" class="secondary">刷新列表</button>
+            </div>
+            <label for="netProfileSelect">网络配置</label>
+            <select id="netProfileSelect"></select>
+            <div class="field-grid">
+              <label for="trainUpdatesInput">训练更新数</label>
+              <input id="trainUpdatesInput" type="number" min="1" step="1" value="2000">
+              <label for="checkpointDirInput">权重目录</label>
+              <input id="checkpointDirInput" type="text" value="checkpoints">
+              <label for="replayEveryUpdatesInput">回放保存间隔</label>
+              <input id="replayEveryUpdatesInput" type="number" min="0" step="1" value="50">
+            </div>
+            <label>
+              <input id="resumeLatestCheckbox" type="checkbox">
+              从目录中的最新 checkpoint 继续
+            </label>
+            <div class="button-row">
+              <button id="startTrainingButton">开始训练</button>
+              <button id="stopTrainingButton" class="secondary">停止训练</button>
+            </div>
+            <pre id="trainingMessage" class="mini-output"></pre>
+          </section>
+        </aside>
+
+        <section class="work-panel training-work-panel">
+          <div class="training-preview-grid">
+            <section class="panel preview-panel">
+              <div class="work-toolbar preview-toolbar">
+                <h2>地图预览</h2>
+                <div id="mapInfo" class="canvas-stats">暂无赛道预览</div>
+              </div>
+              <canvas id="trainingMapCanvas" class="preview-canvas map-canvas" width="960" height="540"></canvas>
+            </section>
+
+            <section class="panel preview-panel">
+              <div class="work-toolbar preview-toolbar">
+                <h2>观测窗口</h2>
+                <div id="patchInfo" class="canvas-stats">策略当前看到的局部网格</div>
+              </div>
+              <canvas id="trainingPatchCanvas" class="summary-canvas" width="320" height="320"></canvas>
+            </section>
+          </div>
+
+          <div class="training-detail-grid">
+            <section class="panel">
+              <h2>当前状态</h2>
+              <pre id="trainingSummary" class="mini-output"></pre>
+            </section>
+
+            <section class="panel">
+              <h2>最近回放</h2>
+              <pre id="replaySummary" class="mini-output"></pre>
+            </section>
+          </div>
+
+          <div class="work-toolbar">
+            <h2>训练日志</h2>
+            <button id="refreshLogsButton" class="secondary">刷新日志</button>
+          </div>
+          <pre id="logOutput" class="log-output"></pre>
+        </section>
+      </main>
+    </div>
+    <script src="/shared.js" defer></script>
+    <script src="/training.js" defer></script>
+  </body>
+</html>

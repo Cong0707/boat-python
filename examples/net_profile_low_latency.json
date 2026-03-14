@@ -1,0 +1,7 @@
+{
+  "base_input_delay_ticks": 1,
+  "jitter_mode": "uniform",
+  "jitter_min_ticks": 0,
+  "jitter_max_ticks": 2,
+  "ticks_per_step": 1
+}

@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>冰船 AI 交互调试</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body data-page="interactive">
+    <div class="page-shell">
+      <header class="topbar">
+        <div class="title-block">
+          <p class="eyebrow">Minecraft 冰船 AI</p>
+          <h1>交互调试</h1>
+        </div>
+        <nav class="nav-links" aria-label="工作台页面">
+          <a href="/">编辑器</a>
+          <a href="/training.html">训练</a>
+          <a href="/interactive.html" class="active">交互调试</a>
+        </nav>
+        <div class="status-cluster">
+          <div class="status-pill" id="simulatorStatus">模拟器：未知</div>
+          <div class="status-pill" id="trainingStatus">训练：空闲</div>
+          <div class="status-pill" id="interactiveStatus">交互：空闲</div>
+        </div>
+      </header>
+
+      <main class="page-main interactive-layout">
+        <aside class="sidebar">
+          <section class="panel">
+            <h2>会话控制</h2>
+            <p class="notice-box">这里不会自动拉起 Java 模拟器。请先确认上方状态栏已经显示“模拟器：已连接”。</p>
+            <label for="trackSourceSelect">赛道来源</label>
+            <select id="trackSourceSelect"></select>
+            <div class="button-row">
+              <button id="refreshTracksButton" class="secondary">刷新列表</button>
+            </div>
+            <label for="netProfileSelect">网络配置</label>
+            <select id="netProfileSelect"></select>
+            <div class="field-grid">
+              <label for="interactiveFpsInput">目标 FPS</label>
+              <input id="interactiveFpsInput" type="number" min="5" step="1" value="30">
+              <label for="interactiveTicksInput">每步 Tick</label>
+              <input id="interactiveTicksInput" type="number" min="1" step="1" value="1">
+            </div>
+            <div class="button-row">
+              <button id="startInteractiveButton">开始</button>
+              <button id="resetInteractiveButton" class="secondary">重置</button>
+              <button id="stopInteractiveButton" class="secondary">停止</button>
+            </div>
+            <p class="hint">聚焦当前页面后使用 W / A / S / D 控制，R 重置会话。</p>
+            <pre id="interactiveMessage" class="mini-output"></pre>
+          </section>
+
+          <section class="panel">
+            <h2>实时状态</h2>
+            <pre id="interactiveSummary" class="mini-output"></pre>
+          </section>
+        </aside>
+
+        <section class="work-panel">
+          <div class="work-toolbar">
+            <h2>观测预览</h2>
+          </div>
+          <canvas id="interactivePatchCanvas" class="summary-canvas" width="320" height="320"></canvas>
+          <pre id="controlOutput" class="log-output">W: 前进
+S: 后退
+A: 左转
+D: 右转
+R: 重置当前会话</pre>
+        </section>
+      </main>
+    </div>
+    <script src="/shared.js" defer></script>
+    <script src="/interactive.js" defer></script>
+  </body>
+</html>

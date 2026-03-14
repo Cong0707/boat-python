@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>冰船 AI 赛道编辑器</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body data-page="editor">
+    <div class="page-shell">
+      <header class="topbar">
+        <div class="title-block">
+          <p class="eyebrow">Minecraft 冰船 AI</p>
+          <h1>赛道编辑器</h1>
+        </div>
+        <nav class="nav-links" aria-label="工作台页面">
+          <a href="/" class="active">编辑器</a>
+          <a href="/training.html">训练</a>
+          <a href="/interactive.html">交互调试</a>
+        </nav>
+        <div class="status-cluster">
+          <div class="status-pill" id="simulatorStatus">模拟器：未知</div>
+          <div class="status-pill" id="trainingStatus">训练：空闲</div>
+          <div class="status-pill" id="interactiveStatus">交互：空闲</div>
+        </div>
+      </header>
+
+      <main class="page-main editor-layout">
+        <aside class="sidebar">
+          <section class="panel">
+            <h2>文件</h2>
+            <label for="trackSelect">赛道文件</label>
+            <select id="trackSelect"></select>
+            <div class="button-row">
+              <button id="loadTrackButton">加载</button>
+              <button id="loadDraftButton" class="secondary">载入草稿</button>
+            </div>
+            <div class="button-row">
+              <button id="saveTrackButton">保存</button>
+              <button id="saveAsTrackButton" class="secondary">另存为</button>
+            </div>
+            <div class="button-row">
+              <button id="newBlankButton" class="secondary">新建空白 256</button>
+              <button id="newLoopButton" class="secondary">新建环形 256</button>
+            </div>
+            <button id="validateTrackButton" class="secondary full-width">校验赛道</button>
+            <pre id="validationOutput" class="mini-output"></pre>
+          </section>
+
+          <section class="panel">
+            <h2>编辑</h2>
+            <label for="layerSelect">编辑层</label>
+            <select id="layerSelect">
+              <option value="tiles">地块</option>
+              <option value="spawn">起点</option>
+              <option value="spawn_set">出生点集合</option>
+              <option value="goal">终点</option>
+              <option value="checkpoints">检查点</option>
+              <option value="centerline">中心线</option>
+            </select>
+            <label>地块画笔</label>
+            <div class="tile-palette" id="tilePalette"></div>
+            <label for="toolSelect">工具</label>
+            <select id="toolSelect">
+              <option value="brush">画笔</option>
+              <option value="rect">矩形</option>
+            </select>
+            <div class="button-row">
+              <button id="undoButton" class="secondary">撤销</button>
+              <button id="redoButton" class="secondary">重做</button>
+            </div>
+            <p class="hint">左键拖动编辑，右键拖动画布，滚轮缩放。</p>
+          </section>
+
+          <section class="panel">
+            <h2>元数据</h2>
+            <label for="netProfileSelect">默认网络配置</label>
+            <select id="netProfileSelect"></select>
+            <label for="episodeLimitInput">单局上限</label>
+            <input id="episodeLimitInput" type="number" min="1" step="1">
+            <label for="tileSizeInput">地块尺寸</label>
+            <input id="tileSizeInput" type="number" min="0.1" step="0.1">
+          </section>
+
+          <section class="panel">
+            <h2>奖励参数</h2>
+            <div class="field-grid" id="rewardFields"></div>
+          </section>
+        </aside>
+
+        <section class="canvas-panel">
+          <div class="canvas-toolbar">
+            <div class="canvas-stats" id="canvasStats">暂无赛道</div>
+            <div class="button-row compact-row">
+              <button id="fitViewButton" class="secondary">适配视图</button>
+              <button id="centerViewButton" class="secondary">居中</button>
+            </div>
+          </div>
+          <div class="canvas-stage" id="canvasStage">
+            <canvas id="editorCanvas"></canvas>
+          </div>
+        </section>
+
+        <aside class="sidebar">
+          <section class="panel">
+            <h2>对象检查器</h2>
+            <div class="inspector-group">
+              <h3>起点</h3>
+              <div class="field-grid" id="spawnFields"></div>
+            </div>
+            <div class="inspector-group">
+              <h3>终点</h3>
+              <div class="field-grid" id="goalFields"></div>
+            </div>
+            <div class="inspector-group">
+              <h3>出生点集合</h3>
+              <select id="spawnSetList" size="5"></select>
+              <div class="button-row">
+                <button id="removeSpawnSetButton" class="secondary">删除</button>
+              </div>
+              <div class="field-grid" id="spawnSetFields"></div>
+            </div>
+            <div class="inspector-group">
+              <h3>检查点</h3>
+              <select id="checkpointList" size="5"></select>
+              <div class="button-row">
+                <button id="removeCheckpointButton" class="secondary">删除</button>
+              </div>
+              <div class="field-grid" id="checkpointFields"></div>
+            </div>
+            <div class="inspector-group">
+              <h3>中心线</h3>
+              <select id="centerlineList" size="6"></select>
+              <div class="button-row">
+                <button id="removeCenterlinePointButton" class="secondary">删除</button>
+                <button id="centerlineUpButton" class="secondary">上移</button>
+                <button id="centerlineDownButton" class="secondary">下移</button>
+              </div>
+              <div class="field-grid" id="centerlineFields"></div>
+            </div>
+          </section>
+        </aside>
+      </main>
+    </div>
+    <script src="/shared.js" defer></script>
+    <script src="/app.js" defer></script>
+  </body>
+</html>
