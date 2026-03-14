@@ -1,11 +1,37 @@
 "use strict";
 
 (() => {
-  const DRAFT_KEY = "boat_workbench_editor_draft_v1";
+  const DRAFT_KEY = "boat_workbench_editor_draft_v2";
+  const LEGACY_DRAFT_KEYS = ["boat_workbench_editor_draft_v1"];
+  const DRAFT_FORMAT = 3;
+  const PATCH_TILE_COLORS = {
+    ".": "#e8dcc5",
+    "#": "#293038",
+    "I": "#79c0ff",
+    "B": "#4d9dff",
+    "~": "#2c7f93",
+  };
+  const LEGACY_REWARD_UPGRADES = {
+    speed_reward_scale: 0.12,
+    center_reward_scale: 0.08,
+    center_reward_radius: 6.5,
+    reverse_penalty_scale: 0.35,
+    stop_penalty: 0.05,
+    stop_speed_threshold: 0.05,
+    spin_penalty_scale: 0.45,
+    spin_speed_threshold: 0.16,
+    heading_penalty_scale: 1.2,
+    heading_penalty_start_deg: 20.0,
+    u_turn_penalty_scale: 1.6,
+    straight_turn_penalty_scale: 3.5,
+    straight_turn_speed_threshold: 0.04,
+    straight_turn_angle_deg: 12.0,
+  };
 
   function apiJson(method, path, body) {
     return fetch(path, {
       method,
+      cache: "no-store",
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body ? JSON.stringify(body) : null,
     }).then(async (response) => {
@@ -79,10 +105,24 @@
     const training = status && status.training ? status.training : null;
     const interactive = status && status.interactive ? status.interactive : null;
     const simulatorTarget = simulator ? `${simulator.host}:${simulator.port}` : "-";
+    const simulatorOccupiedByTraining = Boolean(simulator && !simulator.running && training && training.running);
+    const simulatorOccupiedByInteractive = Boolean(
+      simulator && !simulator.running && interactive && interactive.active && !simulatorOccupiedByTraining
+    );
     setStatusPill(
       elements.simulator,
-      simulator && simulator.running ? `模拟器：已连接 ${simulatorTarget}` : `模拟器：未连接 ${simulatorTarget}`,
-      simulator && simulator.running ? "running" : "idle"
+      simulator && simulator.running
+        ? `模拟器：已连接 ${simulatorTarget}`
+        : simulatorOccupiedByTraining
+          ? `模拟器：训练占用 ${simulatorTarget}`
+          : simulatorOccupiedByInteractive
+            ? `模拟器：交互占用 ${simulatorTarget}`
+            : `模拟器：未连接 ${simulatorTarget}`,
+      simulator && simulator.running
+        ? "running"
+        : (simulatorOccupiedByTraining || simulatorOccupiedByInteractive)
+          ? "running"
+          : "idle"
     );
     setStatusPill(
       elements.training,
@@ -102,6 +142,7 @@
         track,
         path: path || "",
         updated_at: Date.now(),
+        draft_format: DRAFT_FORMAT,
       }));
       return true;
     } catch {
@@ -111,15 +152,26 @@
 
   function loadDraftTrack() {
     try {
-      const raw = localStorage.getItem(DRAFT_KEY);
-      if (!raw) {
-        return null;
+      const keys = [DRAFT_KEY, ...LEGACY_DRAFT_KEYS];
+      for (const key of keys) {
+        const raw = localStorage.getItem(key);
+        if (!raw) {
+          continue;
+        }
+        const payload = JSON.parse(raw);
+        if (!payload || typeof payload !== "object" || !payload.track) {
+          continue;
+        }
+        const upgraded = upgradeDraftPayload(payload);
+        if (key !== DRAFT_KEY || upgraded !== payload) {
+          saveDraftTrack(upgraded.track, upgraded.path || "");
+          if (key !== DRAFT_KEY) {
+            localStorage.removeItem(key);
+          }
+        }
+        return upgraded;
       }
-      const payload = JSON.parse(raw);
-      if (!payload || typeof payload !== "object" || !payload.track) {
-        return null;
-      }
-      return payload;
+      return null;
     } catch {
       return null;
     }
@@ -128,12 +180,44 @@
   function clearDraftTrack() {
     try {
       localStorage.removeItem(DRAFT_KEY);
+      for (const key of LEGACY_DRAFT_KEYS) {
+        localStorage.removeItem(key);
+      }
     } catch {
       return;
     }
   }
 
+  function upgradeDraftPayload(payload) {
+    if ((payload.draft_format || 0) >= DRAFT_FORMAT) {
+      return payload;
+    }
+    const track = cloneValue(payload.track || {});
+    const rewardConfig = track.reward_config && typeof track.reward_config === "object"
+      ? cloneValue(track.reward_config)
+      : {};
+    for (const [key, value] of Object.entries(LEGACY_REWARD_UPGRADES)) {
+      if (!Object.prototype.hasOwnProperty.call(rewardConfig, key) || Number(rewardConfig[key]) === 0) {
+        rewardConfig[key] = value;
+      }
+    }
+    track.reward_config = rewardConfig;
+    return {
+      ...payload,
+      track,
+      draft_format: DRAFT_FORMAT,
+    };
+  }
+
   function drawPatchCanvas(ctx, canvas, grid, options = {}) {
+    if (options.track && options.boat) {
+      drawTrackPatchCanvas(ctx, canvas, grid, options);
+      return;
+    }
+    drawPatchGridCanvas(ctx, canvas, grid, options);
+  }
+
+  function drawPatchGridCanvas(ctx, canvas, grid, options = {}) {
     const width = canvas.width;
     const height = canvas.height;
     ctx.clearRect(0, 0, width, height);
@@ -152,23 +236,21 @@
         const water = channelAt(grid, 2, row, col);
         const checkpoint = channelAt(grid, 3, row, col);
         const goal = channelAt(grid, 4, row, col);
-        let color = "#e8dcc5";
-        if (solid > 0.5) {
-          color = "#293038";
-        } else if (water > 0.5) {
-          color = "#2c7f93";
-        } else if (ice > 0.5) {
-          color = "#79c0ff";
-        }
+        const route = channelAt(grid, 5, row, col);
+        const color = blendPatchColor(solid, ice, water);
         ctx.fillStyle = color;
         ctx.fillRect(col * cellSize, row * cellSize, cellSize + 0.5, cellSize + 0.5);
-        if (checkpoint > 0.5) {
-          ctx.strokeStyle = "rgba(208, 97, 42, 0.9)";
+        if (route > 0.05) {
+          ctx.fillStyle = toRgba(61, 184, 120, 0.12 + 0.45 * clamp01(route));
+          ctx.fillRect(col * cellSize + 1.5, row * cellSize + 1.5, cellSize - 3, cellSize - 3);
+        }
+        if (checkpoint > 0.05) {
+          ctx.strokeStyle = toRgba(208, 97, 42, 0.2 + 0.7 * clamp01(checkpoint));
           ctx.lineWidth = 2;
           ctx.strokeRect(col * cellSize + 2, row * cellSize + 2, cellSize - 4, cellSize - 4);
         }
-        if (goal > 0.5) {
-          ctx.strokeStyle = "rgba(45, 127, 73, 0.95)";
+        if (goal > 0.05) {
+          ctx.strokeStyle = toRgba(45, 127, 73, 0.25 + 0.7 * clamp01(goal));
           ctx.lineWidth = 3;
           ctx.strokeRect(col * cellSize + 2, row * cellSize + 2, cellSize - 4, cellSize - 4);
         }
@@ -196,6 +278,76 @@
     }
   }
 
+  function drawTrackPatchCanvas(ctx, canvas, grid, options = {}) {
+    const width = canvas.width;
+    const height = canvas.height;
+    const track = options.track || null;
+    const boat = options.boat || null;
+    const rows = track && Array.isArray(track.tiles) ? track.tiles : [];
+    if (!track || !boat || !rows.length) {
+      drawPatchGridCanvas(ctx, canvas, grid, options);
+      return;
+    }
+
+    const cells = Array.isArray(grid) && grid.length && Array.isArray(grid[0]) ? grid[0].length : 17;
+    const tileSize = Math.max(0.1, Number(track.tile_size || 1));
+    const cellWorldSize = Math.max(tileSize, Number(options.cellWorldSize || tileSize));
+    const patchWorldSize = cells * cellWorldSize;
+    const margin = 18;
+    const scale = Math.max(1, Math.min((width - margin * 2) / patchWorldSize, (height - margin * 2) / patchWorldSize));
+    const boatColRatio = Number.isFinite(options.boatColRatio) ? Number(options.boatColRatio) : 0.5;
+    const boatRowRatio = Number.isFinite(options.boatRowRatio) ? Number(options.boatRowRatio) : 0.5;
+    const centerX = width * boatColRatio;
+    const centerY = height * boatRowRatio;
+    const yawRad = (Number(options.yawDeg ?? boat.yaw_deg ?? 0) * Math.PI) / 180.0;
+    const halfWorldExtent = patchWorldSize * 0.75 + tileSize * 3;
+    const boatX = Number(boat.x || 0);
+    const boatZ = Number(boat.z || 0);
+    const minCellX = Math.max(0, Math.floor((boatX - halfWorldExtent) / tileSize));
+    const maxCellX = Math.min(Number(track.width || 0) - 1, Math.ceil((boatX + halfWorldExtent) / tileSize));
+    const minCellZ = Math.max(0, Math.floor((boatZ - halfWorldExtent) / tileSize));
+    const maxCellZ = Math.min(Number(track.height || 0) - 1, Math.ceil((boatZ + halfWorldExtent) / tileSize));
+    const patchPixelSize = patchWorldSize * scale;
+    const left = -patchPixelSize * boatColRatio;
+    const top = -patchPixelSize * boatRowRatio;
+
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "#1a2027";
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(centerX + left, centerY + top, patchPixelSize, patchPixelSize);
+    ctx.clip();
+    ctx.translate(centerX, centerY);
+    ctx.scale(1, -1);
+    ctx.rotate(-yawRad);
+
+    for (let cellZ = minCellZ; cellZ <= maxCellZ; cellZ += 1) {
+      const row = String(rows[cellZ] || "");
+      for (let cellX = minCellX; cellX <= maxCellX; cellX += 1) {
+        const symbol = normalizeTrackTileSymbol(row[cellX] || ".");
+        const worldLeft = (cellX * tileSize - boatX) * scale;
+        const worldTop = (cellZ * tileSize - boatZ) * scale;
+        ctx.fillStyle = PATCH_TILE_COLORS[symbol] || PATCH_TILE_COLORS["."];
+        ctx.fillRect(worldLeft, worldTop, tileSize * scale + 0.5, tileSize * scale + 0.5);
+      }
+    }
+
+    ctx.restore();
+
+    ctx.beginPath();
+    ctx.fillStyle = options.accent || "#ffffff";
+    ctx.arc(centerX, centerY, Math.max(4, scale * 0.22), 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(centerX, centerY);
+    ctx.lineTo(centerX, centerY - Math.max(14, scale * 1.3));
+    ctx.strokeStyle = options.accent || "#ffffff";
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
   function clearPatchCanvas(ctx, canvas, message) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.fillStyle = "#1a2027";
@@ -211,6 +363,41 @@
       Number.isFinite(grid[channel][row][col])
       ? Number(grid[channel][row][col])
       : 0;
+  }
+
+  function clamp01(value) {
+    return Math.max(0, Math.min(1, Number(value) || 0));
+  }
+
+  function normalizeTrackTileSymbol(symbol) {
+    if (symbol === "P") {
+      return "I";
+    }
+    if (symbol === " ") {
+      return ".";
+    }
+    return Object.prototype.hasOwnProperty.call(PATCH_TILE_COLORS, symbol) ? symbol : ".";
+  }
+
+  function blendPatchColor(solid, ice, water) {
+    let color = [232, 220, 197];
+    color = mixRgb(color, [121, 192, 255], clamp01(ice));
+    color = mixRgb(color, [44, 127, 147], clamp01(water));
+    color = mixRgb(color, [41, 48, 56], clamp01(solid));
+    return `rgb(${color[0]}, ${color[1]}, ${color[2]})`;
+  }
+
+  function mixRgb(fromColor, toColor, alpha) {
+    const t = clamp01(alpha);
+    return [
+      Math.round(fromColor[0] + (toColor[0] - fromColor[0]) * t),
+      Math.round(fromColor[1] + (toColor[1] - fromColor[1]) * t),
+      Math.round(fromColor[2] + (toColor[2] - fromColor[2]) * t),
+    ];
+  }
+
+  function toRgba(r, g, b, a) {
+    return `rgba(${r}, ${g}, ${b}, ${clamp01(a)})`;
   }
 
   function normalizeYawDegrees(yawDeg) {

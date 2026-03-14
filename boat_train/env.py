@@ -20,6 +20,7 @@ class StepBatch:
     dones: torch.Tensor
     infos: list[dict[str, Any]]
     timings: dict[str, float]
+    payload_ref: bytearray | bytes | None = None
 
 
 class BoatSimEnv:
@@ -31,11 +32,11 @@ class BoatSimEnv:
         port: int = 45999,
     ) -> None:
         self.client = BoatSimClient(host=host, port=port)
-        self.pin_memory = torch.cuda.is_available()
         self.schema = self.client.init()
         self.client.load_track(track_path)
         self.client.set_net_profile(net_profile_path)
         self.schema = self.client.init()
+        self.pin_memory = self._should_pin_memory()
         raw_action_masks = self.schema.get("action_masks")
         if isinstance(raw_action_masks, list) and raw_action_masks:
             self.action_masks = [int(value) for value in raw_action_masks]
@@ -61,6 +62,17 @@ class BoatSimEnv:
     @property
     def action_space(self) -> int:
         return len(self.action_masks)
+
+    def _should_pin_memory(self) -> bool:
+        if not torch.cuda.is_available():
+            return False
+        payload_bytes = (
+            self.batch_size * self.grid_channels * self.grid_size * self.grid_size * 4
+            + self.batch_size * self.state_features * 4
+            + self.batch_size * 4
+            + self.batch_size
+        )
+        return payload_bytes >= 8 * 1024 * 1024
 
     def close(self) -> None:
         self.client.close()
@@ -106,6 +118,7 @@ class BoatSimEnv:
                 "rpc_seconds": float(rpc_seconds),
                 "convert_seconds": float(time.perf_counter() - convert_started_at),
             },
+            payload_ref=None,
         )
         return batch
 
@@ -142,11 +155,14 @@ class BoatSimEnv:
                 "rpc_seconds": float(rpc_seconds),
                 "convert_seconds": 0.0,
             },
+            payload_ref=payload,
         )
 
     def _float_tensor_from_payload(self, payload: memoryview, offset: int, count: int) -> torch.Tensor:
         if hasattr(torch, "frombuffer"):
-            tensor = torch.frombuffer(payload, dtype=torch.float32, count=count, offset=offset).clone()
+            tensor = torch.frombuffer(payload, dtype=torch.float32, count=count, offset=offset)
+            if self.pin_memory:
+                tensor = tensor.clone().pin_memory()
         else:
             values = array.array("f")
             values.frombytes(payload[offset : offset + count * 4].tobytes())
@@ -159,7 +175,8 @@ class BoatSimEnv:
 
     def _bool_tensor_from_payload(self, payload: memoryview, offset: int, count: int) -> torch.Tensor:
         if hasattr(torch, "frombuffer"):
-            tensor = torch.frombuffer(payload, dtype=torch.uint8, count=count, offset=offset).ne(0)
+            raw = torch.frombuffer(payload, dtype=torch.uint8, count=count, offset=offset)
+            tensor = raw.ne(0)
         else:
             tensor = torch.tensor(list(payload[offset : offset + count].tobytes()), dtype=torch.uint8).ne(0)
         if self.pin_memory:

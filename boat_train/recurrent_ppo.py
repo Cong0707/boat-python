@@ -13,7 +13,7 @@ from .model import BoatPolicy
 @dataclass
 class PPOConfig:
     rollout_steps: int = 128
-    ppo_epochs: int = 4
+    ppo_epochs: int = 2
     envs_per_batch: int = 0
     gamma: float = 0.99
     gae_lambda: float = 0.95
@@ -41,13 +41,12 @@ class RolloutStorage:
         self.values = torch.zeros((rollout_steps, num_envs), dtype=torch.float32, device=device)
         self.rewards = torch.zeros((rollout_steps, num_envs), dtype=torch.float32, device=device)
         self.dones = torch.zeros((rollout_steps, num_envs), dtype=torch.float32, device=device)
-        self.episode_starts = torch.zeros((rollout_steps, num_envs), dtype=torch.bool, device=device)
-        self.initial_h = torch.zeros((1, num_envs, hidden_size), dtype=torch.float32, device=device)
-        self.initial_c = torch.zeros((1, num_envs, hidden_size), dtype=torch.float32, device=device)
+        self.valid = torch.zeros((rollout_steps, num_envs), dtype=torch.float32, device=device)
+        self.length = 0
 
     def set_initial_hidden(self, hidden: tuple[torch.Tensor, torch.Tensor]) -> None:
-        self.initial_h.copy_(hidden[0].detach())
-        self.initial_c.copy_(hidden[1].detach())
+        self.length = 0
+        return
 
     def add(
         self,
@@ -58,6 +57,7 @@ class RolloutStorage:
         values: torch.Tensor,
         rewards: torch.Tensor,
         dones: torch.Tensor,
+        valid: torch.Tensor,
         episode_starts: torch.Tensor,
     ) -> None:
         self.grid[step].copy_(obs["grid"])
@@ -67,18 +67,26 @@ class RolloutStorage:
         self.values[step].copy_(values)
         self.rewards[step].copy_(rewards)
         self.dones[step].copy_(dones.float())
-        self.episode_starts[step].copy_(episode_starts)
+        self.valid[step].copy_(valid.float())
+        self.length = max(self.length, step + 1)
 
     def compute_returns(self, last_values: torch.Tensor, gamma: float, gae_lambda: float) -> tuple[torch.Tensor, torch.Tensor]:
-        advantages = torch.zeros_like(self.rewards)
+        step_count = max(0, min(int(self.length), int(self.rewards.size(0))))
+        rewards = self.rewards[:step_count]
+        dones = self.dones[:step_count]
+        values = self.values[:step_count]
+        valid = self.valid[:step_count]
+        advantages = torch.zeros_like(rewards)
         last_gae = torch.zeros_like(last_values)
-        for step in reversed(range(self.rewards.size(0))):
-            next_values = last_values if step == self.rewards.size(0) - 1 else self.values[step + 1]
-            next_non_terminal = 1.0 - self.dones[step]
-            delta = self.rewards[step] + gamma * next_values * next_non_terminal - self.values[step]
+        for step in reversed(range(step_count)):
+            valid_mask = valid[step]
+            next_values = last_values if step == step_count - 1 else values[step + 1]
+            next_non_terminal = 1.0 - dones[step]
+            delta = (rewards[step] + gamma * next_values * next_non_terminal - values[step]) * valid_mask
             last_gae = delta + gamma * gae_lambda * next_non_terminal * last_gae
+            last_gae = last_gae * valid_mask
             advantages[step] = last_gae
-        returns = advantages + self.values
+        returns = advantages + values
         return advantages, returns
 
 
@@ -92,27 +100,51 @@ def ppo_update(
     *,
     grad_scaler: torch.cuda.amp.GradScaler | None = None,
     amp_enabled: bool = False,
+    amp_dtype: torch.dtype = torch.float16,
 ) -> dict[str, float]:
     started_at = time.perf_counter()
     storage_device = storage.values.device
-    advantages, returns = storage.compute_returns(last_values.to(storage_device), config.gamma, config.gae_lambda)
-    advantages = (advantages - advantages.mean()) / (advantages.std().clamp_min(1.0e-6))
+    step_count = max(0, min(int(storage.length), int(storage.actions.size(0))))
+    if step_count <= 0:
+        return {
+            "policy_loss": 0.0,
+            "value_loss": 0.0,
+            "entropy": 0.0,
+            "updates": 0.0,
+            "timing_transfer_seconds": 0.0,
+            "timing_eval_seconds": 0.0,
+            "timing_backward_seconds": 0.0,
+            "timing_step_seconds": 0.0,
+            "timing_total_seconds": time.perf_counter() - started_at,
+            "valid_fraction": 0.0,
+            "epochs_used": 0.0,
+            "rollout_steps_used": 0.0,
+        }
+    advantages, returns = storage.compute_returns(last_values.to(storage_device).detach(), config.gamma, config.gae_lambda)
+    advantage_valid = storage.valid[:step_count] > 0.5
+    if bool(advantage_valid.any().item()):
+        valid_advantages = advantages[advantage_valid]
+        normalized_advantages = (valid_advantages - valid_advantages.mean()) / valid_advantages.std().clamp_min(1.0e-6)
+        advantages = torch.zeros_like(advantages)
+        advantages[advantage_valid] = normalized_advantages
 
     num_envs = storage.actions.size(1)
-    envs_per_batch = num_envs if config.envs_per_batch <= 0 else min(num_envs, config.envs_per_batch)
+    rollout_steps = step_count
     transfer_started_at = time.perf_counter()
     copy_non_blocking = device.type == "cuda" and storage_device.type == "cpu" and storage.grid.is_pinned()
-    grid = storage.grid.to(device, non_blocking=copy_non_blocking)
-    state = storage.state.to(device, non_blocking=copy_non_blocking)
-    actions = storage.actions.to(device, non_blocking=copy_non_blocking)
-    old_logprobs = storage.logprobs.to(device, non_blocking=copy_non_blocking)
-    old_values = storage.values.to(device, non_blocking=copy_non_blocking)
+    grid = storage.grid[:step_count].to(device, non_blocking=copy_non_blocking)
+    state = storage.state[:step_count].to(device, non_blocking=copy_non_blocking)
+    actions = storage.actions[:step_count].to(device, non_blocking=copy_non_blocking)
+    old_logprobs = storage.logprobs[:step_count].to(device, non_blocking=copy_non_blocking)
+    old_values = storage.values[:step_count].to(device, non_blocking=copy_non_blocking)
     batch_advantages_all = advantages.to(device, non_blocking=copy_non_blocking)
     batch_returns_all = returns.to(device, non_blocking=copy_non_blocking)
-    episode_starts_all = storage.episode_starts.to(device, non_blocking=copy_non_blocking)
-    initial_h = storage.initial_h.to(device, non_blocking=copy_non_blocking)
-    initial_c = storage.initial_c.to(device, non_blocking=copy_non_blocking)
+    valid_all = storage.valid[:step_count].to(device, non_blocking=copy_non_blocking)
     transfer_seconds = time.perf_counter() - transfer_started_at
+
+    flat_valid = valid_all.reshape(-1) > 0.5
+    total_samples = int(flat_valid.numel())
+    valid_samples = int(flat_valid.sum().item())
 
     policy_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
     value_loss_sum = torch.zeros((), dtype=torch.float32, device=device)
@@ -127,50 +159,58 @@ def ppo_update(
         "timing_backward_seconds": 0.0,
         "timing_step_seconds": 0.0,
         "timing_total_seconds": 0.0,
+        "valid_fraction": 0.0 if total_samples <= 0 else float(valid_samples) / float(total_samples),
+        "epochs_used": 0.0,
+        "rollout_steps_used": float(step_count),
     }
     update_count = 0
+    if valid_samples <= 0:
+        metrics["timing_total_seconds"] = time.perf_counter() - started_at
+        return metrics
 
-    for _ in range(config.ppo_epochs):
-        env_order = torch.randperm(num_envs, device=device)
-        for env_batch in env_order.split(envs_per_batch):
-            batch_grid = grid[:, env_batch]
-            batch_state = state[:, env_batch]
-            batch_actions = actions[:, env_batch]
-            batch_old_logprobs = old_logprobs[:, env_batch]
-            batch_old_values = old_values[:, env_batch]
-            batch_advantages = batch_advantages_all[:, env_batch]
-            batch_returns = batch_returns_all[:, env_batch]
-            episode_starts = episode_starts_all[:, env_batch]
-            hidden = (
-                initial_h[:, env_batch],
-                initial_c[:, env_batch],
-            )
+    flat_grid = grid.reshape(-1, *grid.shape[-3:])[flat_valid]
+    flat_state = state.reshape(-1, state.shape[-1])[flat_valid]
+    flat_actions = actions.reshape(-1)[flat_valid]
+    flat_old_logprobs = old_logprobs.reshape(-1)[flat_valid]
+    flat_old_values = old_values.reshape(-1)[flat_valid]
+    flat_advantages = batch_advantages_all.reshape(-1)[flat_valid]
+    flat_returns = batch_returns_all.reshape(-1)[flat_valid]
+    sample_batch_size = valid_samples
+    if config.envs_per_batch > 0:
+        sample_batch_size = min(valid_samples, max(1, int(config.envs_per_batch)) * rollout_steps)
+    effective_epochs = max(1, min(int(config.ppo_epochs), int(round(int(config.ppo_epochs) * metrics["valid_fraction"]))))
+    metrics["epochs_used"] = float(effective_epochs)
 
+    for _ in range(effective_epochs):
+        sample_order = torch.randperm(valid_samples, device=device)
+        for sample_batch in sample_order.split(sample_batch_size):
+            batch_grid = flat_grid[sample_batch]
+            batch_state = flat_state[sample_batch]
+            batch_actions = flat_actions[sample_batch]
+            batch_old_logprobs = flat_old_logprobs[sample_batch]
+            batch_old_values = flat_old_values[sample_batch]
+            batch_advantages = flat_advantages[sample_batch]
+            batch_returns = flat_returns[sample_batch]
             eval_started_at = time.perf_counter()
-            with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=amp_enabled):
-                new_logprobs, new_values, entropy = policy.evaluate_sequence(
-                    batch_grid,
-                    batch_state,
-                    hidden,
-                    episode_starts,
-                    batch_actions,
-                )
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                new_logprobs, new_values, entropy = policy.evaluate_actions(batch_grid, batch_state, batch_actions)
             metrics["timing_eval_seconds"] += time.perf_counter() - eval_started_at
             new_logprobs = new_logprobs.float()
             new_values = new_values.float()
             entropy = entropy.float()
+            valid_count = float(max(1, batch_actions.numel()))
             ratio = (new_logprobs - batch_old_logprobs).exp()
             surrogate_a = ratio * batch_advantages
             surrogate_b = ratio.clamp(1.0 - config.clip_coef, 1.0 + config.clip_coef) * batch_advantages
-            policy_loss = -torch.min(surrogate_a, surrogate_b).mean()
+            policy_loss = -torch.min(surrogate_a, surrogate_b).sum() / valid_count
 
             value_delta = new_values - batch_old_values
             clipped_values = batch_old_values + value_delta.clamp(-config.clip_coef, config.clip_coef)
             value_loss_unclipped = (new_values - batch_returns).pow(2)
             value_loss_clipped = (clipped_values - batch_returns).pow(2)
-            value_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).mean()
+            value_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).sum() / valid_count
 
-            entropy_bonus = entropy.mean()
+            entropy_bonus = entropy.sum() / valid_count
             loss = policy_loss + config.vf_coef * value_loss - config.ent_coef * entropy_bonus
 
             optimizer.zero_grad(set_to_none=True)

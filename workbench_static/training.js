@@ -1,6 +1,7 @@
 "use strict";
 
 const Common = window.WorkbenchCommon;
+const UI_BUILD = document.body.dataset.staticVersion || "dev";
 
 const TILE_COLORS = {
   ".": "#ece4d4",
@@ -10,6 +11,19 @@ const TILE_COLORS = {
   "~": "#2c7f93",
 };
 
+const POPULATION_COLORS = [
+  "#d04f3d",
+  "#267d64",
+  "#2f6fb1",
+  "#b26a1f",
+  "#8f4bb8",
+  "#0c7f8c",
+  "#c23f70",
+  "#5a7c1e",
+  "#7d4f2d",
+  "#4962b2",
+];
+
 const dom = {
   simulatorStatus: document.getElementById("simulatorStatus"),
   trainingStatus: document.getElementById("trainingStatus"),
@@ -18,6 +32,9 @@ const dom = {
   refreshTracksButton: document.getElementById("refreshTracksButton"),
   netProfileSelect: document.getElementById("netProfileSelect"),
   trainUpdatesInput: document.getElementById("trainUpdatesInput"),
+  modelCountInput: document.getElementById("modelCountInput"),
+  hiddenSizeInput: document.getElementById("hiddenSizeInput"),
+  encoderDimInput: document.getElementById("encoderDimInput"),
   checkpointDirInput: document.getElementById("checkpointDirInput"),
   replayEveryUpdatesInput: document.getElementById("replayEveryUpdatesInput"),
   resumeLatestCheckbox: document.getElementById("resumeLatestCheckbox"),
@@ -26,6 +43,7 @@ const dom = {
   trainingMessage: document.getElementById("trainingMessage"),
   trainingMapCanvas: document.getElementById("trainingMapCanvas"),
   mapInfo: document.getElementById("mapInfo"),
+  cohortSummary: document.getElementById("cohortSummary"),
   trainingPatchCanvas: document.getElementById("trainingPatchCanvas"),
   patchInfo: document.getElementById("patchInfo"),
   trainingSummary: document.getElementById("trainingSummary"),
@@ -57,6 +75,7 @@ const state = {
   patchCtx: dom.trainingPatchCanvas.getContext("2d"),
   mapCtx: dom.trainingMapCanvas.getContext("2d"),
   renderHandle: null,
+  trainFormSignature: "",
 };
 
 function init() {
@@ -100,7 +119,7 @@ async function bootstrap() {
 function startPollers() {
   stopPollers();
   state.pollers.status = window.setInterval(() => void pollStatus(), 1000);
-  state.pollers.preview = window.setInterval(() => void pollLivePreview(), 80);
+  state.pollers.preview = window.setInterval(() => void pollLivePreview(), 33);
   state.pollers.replay = window.setInterval(() => void pollReplay(), 1500);
   state.pollers.logs = window.setInterval(() => void refreshLogs(false), 2000);
 }
@@ -215,18 +234,63 @@ function applyStatus(status) {
   state.trainStatus = status.training || null;
   state.tracks = status.tracks || [];
   state.netProfiles = status.net_profiles || [];
-  if (state.trainStatus && state.trainStatus.checkpoint_dir) {
-    dom.checkpointDirInput.value = state.trainStatus.checkpoint_dir;
-  }
-  const lastOptions = state.trainStatus && state.trainStatus.last_args ? state.trainStatus.last_args.options || {} : {};
-  if (lastOptions.resume_latest !== undefined) {
-    dom.resumeLatestCheckbox.checked = Boolean(lastOptions.resume_latest);
-  }
+  syncTrainFormFromStatus();
   Common.updateStatusPills(status, {
     simulator: dom.simulatorStatus,
     training: dom.trainingStatus,
     interactive: dom.interactiveStatus,
   });
+}
+
+function syncTrainFormFromStatus() {
+  if (!state.trainStatus) {
+    return;
+  }
+  const checkpointDir = state.trainStatus.checkpoint_dir || "";
+  const lastArgs = state.trainStatus.last_args || {};
+  const lastOptions = lastArgs.options || {};
+  const signature = JSON.stringify({
+    checkpoint_dir: checkpointDir,
+    track_path: lastArgs.track_path || "",
+    net_profile_path: lastArgs.net_profile_path || "",
+    updates: lastOptions.updates,
+    model_count: lastOptions.model_count,
+    hidden_size: lastOptions.hidden_size,
+    encoder_dim: lastOptions.encoder_dim,
+    replay_every_updates: lastOptions.replay_every_updates,
+    resume_latest: lastOptions.resume_latest,
+  });
+  if (signature === state.trainFormSignature) {
+    return;
+  }
+  state.trainFormSignature = signature;
+  if (checkpointDir) {
+    dom.checkpointDirInput.value = checkpointDir;
+  }
+  if (lastArgs.track_path && [...dom.trackSourceSelect.options].some((option) => option.value === lastArgs.track_path)) {
+    dom.trackSourceSelect.value = lastArgs.track_path;
+  }
+  if (lastArgs.net_profile_path && [...dom.netProfileSelect.options].some((option) => option.value === lastArgs.net_profile_path)) {
+    dom.netProfileSelect.value = lastArgs.net_profile_path;
+  }
+  if (lastOptions.updates !== undefined) {
+    dom.trainUpdatesInput.value = Math.max(1, Number(lastOptions.updates) || 2000);
+  }
+  if (lastOptions.replay_every_updates !== undefined) {
+    dom.replayEveryUpdatesInput.value = Math.max(0, Number(lastOptions.replay_every_updates) || 0);
+  }
+  if (lastOptions.resume_latest !== undefined) {
+    dom.resumeLatestCheckbox.checked = Boolean(lastOptions.resume_latest);
+  }
+  if (lastOptions.model_count !== undefined) {
+    dom.modelCountInput.value = Math.max(1, Number(lastOptions.model_count) || 1);
+  }
+  if (lastOptions.hidden_size !== undefined) {
+    dom.hiddenSizeInput.value = Math.max(64, Number(lastOptions.hidden_size) || 192);
+  }
+  if (lastOptions.encoder_dim !== undefined) {
+    dom.encoderDimInput.value = Math.max(32, Number(lastOptions.encoder_dim) || 96);
+  }
 }
 
 function populateTrackSources() {
@@ -278,11 +342,21 @@ function populateNetProfiles() {
 
 async function startTraining() {
   try {
+    const modelCount = Math.max(1, Math.round(Common.toNumber(dom.modelCountInput.value, 1)));
+    const hiddenSize = Math.max(64, Math.round(Common.toNumber(dom.hiddenSizeInput.value, 192)));
+    const encoderDim = Math.max(32, Math.round(Common.toNumber(dom.encoderDimInput.value, 96)));
+    const simulatorBatchSize = Number(state.status && state.status.simulator ? state.status.simulator.batch_size : 0);
+    if (simulatorBatchSize && modelCount > simulatorBatchSize) {
+      throw new Error(`并行模型数 ${modelCount} 不能超过模拟器 batch_size ${simulatorBatchSize}`);
+    }
     const body = buildTrackSourceBody();
     body.net_profile_path = dom.netProfileSelect.value;
     body.checkpoint_dir = dom.checkpointDirInput.value.trim();
     body.options = {
       updates: Math.max(1, Math.round(Common.toNumber(dom.trainUpdatesInput.value, 2000))),
+      model_count: modelCount,
+      hidden_size: hiddenSize,
+      encoder_dim: encoderDim,
       replay_every_updates: Math.max(0, Math.round(Common.toNumber(dom.replayEveryUpdatesInput.value, 50))),
       resume_latest: Boolean(dom.resumeLatestCheckbox.checked),
     };
@@ -328,6 +402,7 @@ function renderAll() {
   const activeView = buildActiveView();
   renderPatch(activeView);
   renderMap(activeView);
+  renderCohortSummary(activeView);
   renderTrainingSummary(activeView);
   renderReplaySummary();
 }
@@ -345,6 +420,7 @@ function buildActiveView() {
       done: state.livePreview.done,
       actionMask: state.livePreview.action_mask ?? state.livePreview.action,
       actionIndex: state.livePreview.action_index,
+      population: Array.isArray(state.livePreview.population) ? state.livePreview.population : [],
       training: state.livePreview.training || {},
       timestamp: Number(state.livePreview.timestamp || 0),
     };
@@ -372,31 +448,87 @@ function buildActiveView() {
 function renderPatch(activeView) {
   if (!activeView || !activeView.obs || !activeView.obs.grid) {
     Common.clearPatchCanvas(state.patchCtx, dom.trainingPatchCanvas, "暂无训练预览");
-    dom.patchInfo.textContent = "策略当前看到的局部网格";
+    dom.patchInfo.textContent = "策略当前的局部采样窗口";
     return;
   }
+  const patchBoat = activeView.mode === "live"
+    ? projectBoatState(activeView.boat, activeView.timestamp)
+    : activeView.boat || null;
   Common.drawPatchCanvas(state.patchCtx, dom.trainingPatchCanvas, activeView.obs.grid, {
     accent: activeView.mode === "live" ? "#2d7f49" : "#d0612a",
     title: activeView.label,
-    yawDeg: activeView.boat ? activeView.boat.yaw_deg : null,
+    yawDeg: patchBoat ? patchBoat.yaw_deg : null,
+    boat: patchBoat,
+    track: activeView.track,
+    cellWorldSize: Number(activeView.info && activeView.info.observation_cell_world_size) || null,
   });
   dom.patchInfo.textContent =
-    `${activeView.label} | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
+    `${activeView.label} | 8x8区块路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
 }
 
 function renderMap(activeView) {
   if (!activeView || !activeView.track) {
     clearMapCanvas("暂无赛道预览");
-    dom.mapInfo.textContent = "暂无赛道预览";
+    dom.mapInfo.textContent = `暂无赛道预览 | 前端=${UI_BUILD}`;
     return;
   }
   const boat = activeView.mode === "live"
     ? projectBoatState(activeView.boat, activeView.timestamp)
     : activeView.boat || null;
-  drawTrackMap(activeView.track, boat, activeView.mode);
+  const population = activeView.mode === "live"
+    ? projectPopulationBoats(activeView.population, activeView.timestamp)
+    : [];
+  const declaredPopulationSize = Math.max(
+    population.length,
+    Number(activeView.training && activeView.training.population_size ? activeView.training.population_size : 0)
+  );
+  drawTrackMap(activeView.track, boat, activeView.mode, population);
   const displayBoat = boat || {};
+  const waitingCount = population.filter((item) => item.done).length;
+  const populationLabel = declaredPopulationSize
+    ? ` | 可见模型=${population.length}/${declaredPopulationSize}${waitingCount ? ` | 等待重开=${waitingCount}` : ""}`
+    : "";
   dom.mapInfo.textContent =
-    `${activeView.label} | 位置=(${Common.formatMaybeNumber(displayBoat.x, 2)}, ${Common.formatMaybeNumber(displayBoat.z, 2)}) | 朝向=${Common.formatMaybeNumber(displayBoat.yaw_deg, 2)}`;
+    `${activeView.label} | 位置=(${Common.formatMaybeNumber(displayBoat.x, 2)}, ${Common.formatMaybeNumber(displayBoat.z, 2)}) | 朝向=${Common.formatMaybeNumber(displayBoat.yaw_deg, 2)}${populationLabel} | 前端=${UI_BUILD}`;
+}
+
+function renderCohortSummary(activeView) {
+  if (!dom.cohortSummary) {
+    return;
+  }
+  const lines = [`前端版本=${UI_BUILD}`];
+  if (!activeView || activeView.mode !== "live") {
+    lines.push("同组快照=暂无实时训练");
+    dom.cohortSummary.textContent = lines.join("\n");
+    return;
+  }
+  const training = activeView.training || {};
+  const population = Array.isArray(activeView.population) ? activeView.population : [];
+  const declaredPopulationSize = Math.max(
+    population.length,
+    Number(training.population_size || 0)
+  );
+  const currentModel = Number(training.model_index || 0) + 1;
+  const waitingCount = population.filter((item) => item && item.done).length;
+  lines.push(`同组快照=${population.length}/${declaredPopulationSize || "-"}`);
+  lines.push(`同组等待重开=${waitingCount}`);
+  lines.push(`预览模型=${currentModel}/${declaredPopulationSize || Math.max(1, currentModel)}`);
+  lines.push(`预览时间=${formatPreviewTimestamp(activeView.timestamp)}`);
+  if (declaredPopulationSize > 1 && population.length === 0) {
+    lines.push("警告=当前页面没有拿到同组快照，请按 Ctrl+F5 强制刷新");
+  } else if (population.length) {
+    lines.push(
+      "同组状态=" + population
+        .map((item) => {
+          const modelNumber = Number(item && item.model_index !== undefined ? item.model_index : -1) + 1;
+          return `M${modelNumber}:${item && item.done ? "等待" : "运行"}`;
+        })
+        .join(" ")
+    );
+  } else {
+    lines.push("同组状态=暂无");
+  }
+  dom.cohortSummary.textContent = lines.join("\n");
 }
 
 function renderTrainingSummary(activeView) {
@@ -408,7 +540,8 @@ function renderTrainingSummary(activeView) {
   }
   const info = activeView.info || {};
   const boat = activeView.boat || {};
-  const lines = [`来源=${activeView.label}`];
+  const population = Array.isArray(activeView.population) ? activeView.population : [];
+  const lines = [`前端版本=${UI_BUILD}`, `来源=${activeView.label}`];
   lines.push(`动作=${Common.actionMaskLabel(activeView.actionMask)}`);
   lines.push(`动作索引=${activeView.actionIndex ?? "-"}`);
   lines.push(`奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`);
@@ -419,6 +552,9 @@ function renderTrainingSummary(activeView) {
   }
   lines.push(`队列=${info.queue_size ?? "-"}`);
   lines.push(`步进 Tick=${info.ticks ?? "-"}`);
+  if (info.spin_ticks !== undefined) {
+    lines.push(`连续空转 Tick=${info.spin_ticks}`);
+  }
   lines.push(`位置=(${Common.formatMaybeNumber(boat.x, 2)}, ${Common.formatMaybeNumber(boat.z, 2)})`);
   lines.push(`速度=(${Common.formatMaybeNumber(boat.vx, 3)}, ${Common.formatMaybeNumber(boat.vz, 3)})`);
   if (info.forward_speed !== undefined) {
@@ -442,12 +578,38 @@ function renderTrainingSummary(activeView) {
   }
   if (info.heading_penalty !== undefined || info.u_turn_penalty !== undefined || info.yaw_speed_penalty !== undefined) {
     lines.push(
-      `转向惩罚=大角度 ${Common.formatMaybeNumber(info.heading_penalty, 3)} / 掉头 ${Common.formatMaybeNumber(info.u_turn_penalty, 3)} / 角速度 ${Common.formatMaybeNumber(info.yaw_speed_penalty, 3)}`
+      `转向惩罚=方向 ${Common.formatMaybeNumber(info.heading_penalty, 3)} / 掉头 ${Common.formatMaybeNumber(info.u_turn_penalty, 3)} / 角速度 ${Common.formatMaybeNumber(info.yaw_speed_penalty, 3)}`
     );
+  }
+  if (info.straight_turn_penalty !== undefined) {
+    lines.push(`直道转向惩罚=${Common.formatMaybeNumber(info.straight_turn_penalty, 3)} | 赛道转角=${Common.formatMaybeNumber(info.track_turn_angle_deg, 1)}°`);
   }
   lines.push(`朝向=${Common.formatMaybeNumber(boat.yaw_deg, 2)}`);
   if (activeView.mode === "live") {
     const training = activeView.training || {};
+    const declaredPopulationSize = Math.max(
+      population.length,
+      Number(training.population_size || 0)
+    );
+    if (training.population_size !== undefined) {
+      const currentModel = Number(training.model_index || 0) + 1;
+      lines.push(`模型=${currentModel}/${training.population_size}`);
+    }
+    if (population.length) {
+      const waitingCount = population.filter((item) => item && item.done).length;
+      lines.push(`同组可见模型=${population.length}`);
+      lines.push(`同组等待重开=${waitingCount}`);
+      const groupSummary = population
+        .map((item) => {
+          const modelNumber = Number(item.model_index || 0) + 1;
+          return `M${modelNumber}:${item.done ? "等待" : "运行"}`;
+        })
+        .join(" ");
+      lines.push(`同组状态=${groupSummary}`);
+    } else if (declaredPopulationSize > 1) {
+      lines.push(`同组可见模型=0/${declaredPopulationSize}`);
+      lines.push("同组状态=当前页面没有拿到同组快照，请按 Ctrl+F5 强制刷新");
+    }
     lines.push(`更新=${training.update ?? "-"}`);
     lines.push(`全局步数=${training.global_step ?? "-"}`);
     lines.push(`回合收益=${Common.formatMaybeNumber(training.episode_return, 3)}`);
@@ -489,29 +651,150 @@ function extractBoatState(info) {
   };
 }
 
-function drawTrackMap(track, boat, mode) {
+function extractPopulationBoat(entry) {
+  const boat = extractBoatState(entry && entry.info ? entry.info : {});
+  return {
+    ...boat,
+    env_index: Number(entry && entry.env_index !== undefined ? entry.env_index : -1),
+    model_index: Number(entry && entry.model_index !== undefined ? entry.model_index : -1),
+    action_mask: Number(entry && entry.action_mask !== undefined ? entry.action_mask : 0),
+    done: Boolean(entry && entry.done),
+  };
+}
+
+function projectPopulationBoats(population, timestampSeconds) {
+  if (!Array.isArray(population)) {
+    return [];
+  }
+  return population
+    .map((entry) => {
+      const projected = projectBoatState(extractPopulationBoat(entry), timestampSeconds);
+      if (!projected) {
+        return null;
+      }
+      return {
+        ...projected,
+        env_index: Number(entry.env_index ?? -1),
+        model_index: Number(entry.model_index ?? -1),
+        action_mask: Number(entry.action_mask ?? 0),
+        done: Boolean(entry.done),
+      };
+    })
+    .filter(Boolean);
+}
+
+function layoutPopulationMarkers(cache, population) {
+  if (!Array.isArray(population) || !population.length) {
+    return [];
+  }
+  const threshold = Math.max(6, cache.scale * 0.45);
+  const clusters = [];
+  for (const boat of population) {
+    const screenX = cache.offsetX + boat.x * cache.scale;
+    const screenY = cache.offsetY + boat.z * cache.scale;
+    let assigned = false;
+    for (const cluster of clusters) {
+      const dx = screenX - cluster.centerX;
+      const dy = screenY - cluster.centerY;
+      if (Math.hypot(dx, dy) <= threshold) {
+        cluster.items.push({ ...boat, draw_x: screenX, draw_y: screenY });
+        const count = cluster.items.length;
+        cluster.centerX = ((cluster.centerX * (count - 1)) + screenX) / count;
+        cluster.centerY = ((cluster.centerY * (count - 1)) + screenY) / count;
+        assigned = true;
+        break;
+      }
+    }
+    if (!assigned) {
+      clusters.push({
+        centerX: screenX,
+        centerY: screenY,
+        items: [{ ...boat, draw_x: screenX, draw_y: screenY }],
+      });
+    }
+  }
+
+  const laidOut = [];
+  for (const cluster of clusters) {
+    if (cluster.items.length === 1) {
+      laidOut.push(cluster.items[0]);
+      continue;
+    }
+    const spreadRadius = Math.max(10, 6 + cluster.items.length * 2.5);
+    cluster.items.forEach((boat, index) => {
+      const angle = (-Math.PI / 2) + (Math.PI * 2 * index) / cluster.items.length;
+      laidOut.push({
+        ...boat,
+        stack_center_x: cluster.centerX,
+        stack_center_y: cluster.centerY,
+        stack_size: cluster.items.length,
+        draw_x: cluster.centerX + Math.cos(angle) * spreadRadius,
+        draw_y: cluster.centerY + Math.sin(angle) * spreadRadius,
+      });
+    });
+  }
+  return laidOut;
+}
+
+function drawTrackMap(track, boat, mode, population = []) {
   const ctx = state.mapCtx;
   const canvas = dom.trainingMapCanvas;
   const cache = ensureMapCache(track);
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(cache.canvas, 0, 0);
+  if (Array.isArray(population) && population.length) {
+    const laidOutPopulation = layoutPopulationMarkers(cache, population);
+    for (const item of laidOutPopulation) {
+      const baseColor = POPULATION_COLORS[((item.model_index % POPULATION_COLORS.length) + POPULATION_COLORS.length) % POPULATION_COLORS.length];
+      drawBoatMarker(ctx, cache, item, item.done ? `${baseColor}66` : baseColor, `M${Number(item.model_index) + 1}`, item.done);
+    }
+    return;
+  }
   if (boat) {
-    const centerX = cache.offsetX + boat.x * cache.scale;
-    const centerY = cache.offsetY + boat.z * cache.scale;
-    const radius = Math.max(5, cache.scale * 0.35);
-    const yawRad = (Number(boat.yaw_deg || 0) * Math.PI) / 180.0;
-    const headingX = -Math.sin(yawRad);
-    const headingY = Math.cos(yawRad);
+    drawBoatMarker(ctx, cache, boat, mode === "live" ? "#2d7f49" : "#d0612a", "", false);
+  }
+}
+
+function drawBoatMarker(ctx, cache, boat, color, label, waitingReset) {
+  const centerX = Number.isFinite(boat.draw_x) ? boat.draw_x : cache.offsetX + boat.x * cache.scale;
+  const centerY = Number.isFinite(boat.draw_y) ? boat.draw_y : cache.offsetY + boat.z * cache.scale;
+  const radius = Math.max(5, cache.scale * 0.35);
+  const yawRad = (Number(boat.yaw_deg || 0) * Math.PI) / 180.0;
+  const headingX = -Math.sin(yawRad);
+  const headingY = Math.cos(yawRad);
+  if (Number.isFinite(boat.stack_center_x) && Number.isFinite(boat.stack_center_y)) {
     ctx.beginPath();
-    ctx.fillStyle = mode === "live" ? "#2d7f49" : "#d0612a";
-    ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(centerX, centerY);
-    ctx.lineTo(centerX + headingX * radius * 2.3, centerY + headingY * radius * 2.3);
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 2;
+    ctx.moveTo(boat.stack_center_x, boat.stack_center_y);
+    ctx.lineTo(centerX, centerY);
+    ctx.strokeStyle = "#1f243055";
+    ctx.lineWidth = 1;
     ctx.stroke();
+    ctx.beginPath();
+    ctx.fillStyle = "#1f2430aa";
+    ctx.arc(boat.stack_center_x, boat.stack_center_y, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.fillStyle = color;
+  ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);
+  ctx.fill();
+  if (waitingReset) {
+    ctx.beginPath();
+    ctx.arc(centerX, centerY, radius + 2.5, 0, Math.PI * 2);
+    ctx.strokeStyle = "#1f2430";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+  ctx.beginPath();
+  ctx.moveTo(centerX, centerY);
+  ctx.lineTo(centerX + headingX * radius * 2.3, centerY + headingY * radius * 2.3);
+  ctx.strokeStyle = waitingReset ? "#1f2430" : "#ffffff";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  if (label) {
+    ctx.fillStyle = "#1f2430";
+    ctx.font = "12px Consolas, monospace";
+    ctx.fillText(label, centerX + radius + 3, centerY - radius - 1);
   }
 }
 
@@ -522,6 +805,19 @@ function clearMapCanvas(message) {
   state.mapCtx.fillStyle = "#576271";
   state.mapCtx.font = "16px Consolas, monospace";
   state.mapCtx.fillText(message, 22, 30);
+}
+
+function formatPreviewTimestamp(timestampSeconds) {
+  const timestamp = Number(timestampSeconds || 0);
+  if (!Number.isFinite(timestamp) || timestamp <= 0) {
+    return "-";
+  }
+  return new Date(timestamp * 1000).toLocaleTimeString("zh-CN", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
 }
 
 function normalizeTileSymbol(symbol) {

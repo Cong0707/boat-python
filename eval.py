@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 from boat_train.env import BoatSimEnv
-from boat_train.model import BoatPolicy
+from boat_train.model import BoatPolicy, checkpoint_model_config
 
 
 def parse_args() -> argparse.Namespace:
@@ -32,7 +32,7 @@ def main() -> None:
 
     env = BoatSimEnv(track_path=args.track, net_profile_path=args.net_profile, host=args.host, port=args.port)
     obs_batch = env.reset()
-    for key in ("grid_channels", "grid_size", "state_features"):
+    for key in ("grid_channels", "state_features"):
         expected = env.schema.get(key)
         actual = checkpoint_schema.get(key)
         if actual is None or expected is None:
@@ -41,12 +41,16 @@ def main() -> None:
             raise RuntimeError(
                 f"Checkpoint 与当前模拟器结构不兼容：{key} checkpoint={actual}, current={expected}"
             )
+    model_config = checkpoint_model_config(checkpoint_schema)
     policy = BoatPolicy(
         grid_channels=env.grid_channels,
         state_dim=env.state_features,
         action_dim=int(checkpoint_schema.get("action_space", env.action_space)),
+        hidden_size=model_config["hidden_size"],
+        encoder_dim=model_config["encoder_dim"],
     ).to(device)
     policy.load_state_dict(checkpoint["model_state_dict"])
+    policy.prepare_for_device()
     policy.eval()
     action_masks = [int(value) for value in checkpoint_action_masks] if checkpoint_action_masks else list(env.action_masks)
     if len(action_masks) != policy.action_dim:

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Any, Mapping, Tuple
 
 import torch
 from torch import nn
@@ -9,6 +9,44 @@ from torch.distributions import Categorical
 
 HiddenState = Tuple[torch.Tensor, torch.Tensor]
 
+LEGACY_MODEL_CONFIG = {
+    "hidden_size": 128,
+    "encoder_dim": 64,
+}
+
+DEFAULT_MODEL_CONFIG = {
+    "hidden_size": 192,
+    "encoder_dim": 96,
+}
+
+
+def resolve_model_config(
+    raw_config: Mapping[str, Any] | None = None,
+    *,
+    default_hidden_size: int = DEFAULT_MODEL_CONFIG["hidden_size"],
+    default_encoder_dim: int = DEFAULT_MODEL_CONFIG["encoder_dim"],
+) -> dict[str, int]:
+    hidden_size = default_hidden_size
+    encoder_dim = default_encoder_dim
+    if raw_config is not None:
+        if raw_config.get("hidden_size") is not None:
+            hidden_size = int(raw_config["hidden_size"])
+        if raw_config.get("encoder_dim") is not None:
+            encoder_dim = int(raw_config["encoder_dim"])
+    return {
+        "hidden_size": max(64, hidden_size),
+        "encoder_dim": max(32, encoder_dim),
+    }
+
+
+def checkpoint_model_config(schema: Mapping[str, Any] | None) -> dict[str, int]:
+    raw_model_config = None if schema is None else schema.get("model_config")
+    return resolve_model_config(
+        raw_model_config if isinstance(raw_model_config, Mapping) else None,
+        default_hidden_size=LEGACY_MODEL_CONFIG["hidden_size"],
+        default_encoder_dim=LEGACY_MODEL_CONFIG["encoder_dim"],
+    )
+
 
 class BoatPolicy(nn.Module):
     def __init__(
@@ -16,41 +54,63 @@ class BoatPolicy(nn.Module):
         grid_channels: int,
         state_dim: int,
         action_dim: int = 9,
-        hidden_size: int = 128,
+        hidden_size: int = DEFAULT_MODEL_CONFIG["hidden_size"],
+        encoder_dim: int = DEFAULT_MODEL_CONFIG["encoder_dim"],
     ) -> None:
         super().__init__()
-        self.hidden_size = hidden_size
+        resolved = resolve_model_config(
+            {
+                "hidden_size": hidden_size,
+                "encoder_dim": encoder_dim,
+            }
+        )
+        self.hidden_size = resolved["hidden_size"]
+        self.encoder_dim = resolved["encoder_dim"]
         self.action_dim = action_dim
+        self.grid_base_channels = max(16, self.encoder_dim // 4)
+        self.fusion_dim = self.encoder_dim * 2
 
         self.grid_encoder = nn.Sequential(
-            nn.Conv2d(grid_channels, 16, kernel_size=3, padding=1),
+            nn.Conv2d(grid_channels, self.grid_base_channels, kernel_size=3, padding=1),
             nn.SiLU(),
-            nn.Conv2d(16, 32, kernel_size=3, stride=2, padding=1),
+            nn.Conv2d(self.grid_base_channels, self.grid_base_channels * 2, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.Conv2d(self.grid_base_channels * 2, self.grid_base_channels * 4, kernel_size=3, stride=2, padding=1),
             nn.SiLU(),
             nn.AdaptiveAvgPool2d((1, 1)),
             nn.Flatten(),
-            nn.Linear(64, 64),
+            nn.Linear(self.grid_base_channels * 4, self.encoder_dim),
             nn.Tanh(),
         )
         self.state_encoder = nn.Sequential(
-            nn.Linear(state_dim, 64),
+            nn.Linear(state_dim, self.encoder_dim),
             nn.Tanh(),
-            nn.Linear(64, 64),
+            nn.Linear(self.encoder_dim, self.encoder_dim),
             nn.Tanh(),
         )
         self.fusion = nn.Sequential(
-            nn.Linear(128, 128),
+            nn.Linear(self.encoder_dim * 2, self.fusion_dim),
+            nn.Tanh(),
+            nn.Linear(self.fusion_dim, self.fusion_dim),
             nn.Tanh(),
         )
-        self.lstm = nn.LSTM(input_size=128, hidden_size=hidden_size, num_layers=1)
-        self.actor = nn.Linear(hidden_size, action_dim)
-        self.critic = nn.Linear(hidden_size, 1)
+        self.policy_head = nn.Sequential(
+            nn.Linear(self.fusion_dim, self.hidden_size),
+            nn.SiLU(),
+            nn.Linear(self.hidden_size, self.hidden_size),
+            nn.SiLU(),
+        )
+        self.actor = nn.Linear(self.hidden_size, action_dim)
+        self.critic = nn.Linear(self.hidden_size, 1)
+
+    def export_config(self) -> dict[str, int]:
+        return {
+            "hidden_size": self.hidden_size,
+            "encoder_dim": self.encoder_dim,
+        }
 
     def prepare_for_device(self) -> None:
-        # Let cuDNN reuse a packed layout for the recurrent weights after device moves / checkpoint loads.
-        self.lstm.flatten_parameters()
+        return
 
     def initial_state(self, batch_size: int, device: torch.device) -> HiddenState:
         h = torch.zeros(1, batch_size, self.hidden_size, device=device)
@@ -86,8 +146,7 @@ class BoatPolicy(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, HiddenState]:
         hidden = self.mask_hidden(hidden, episode_start)
         features = self.encode_batch(grid, state)
-        output, hidden = self.lstm(features.unsqueeze(0), hidden)
-        latent = output.squeeze(0)
+        latent = self.policy_head(features)
         logits = self.actor(latent)
         values = self.critic(latent).squeeze(-1)
         dist = Categorical(logits=logits)
@@ -105,8 +164,8 @@ class BoatPolicy(nn.Module):
     ) -> tuple[torch.Tensor, HiddenState]:
         hidden = self.mask_hidden(hidden, episode_start)
         features = self.encode_batch(grid, state)
-        output, hidden = self.lstm(features.unsqueeze(0), hidden)
-        values = self.critic(output.squeeze(0)).squeeze(-1)
+        latent = self.policy_head(features)
+        values = self.critic(latent).squeeze(-1)
         return values, hidden
 
     def evaluate_sequence(
@@ -117,32 +176,25 @@ class BoatPolicy(nn.Module):
         episode_starts: torch.Tensor,
         actions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        time_steps = state.shape[0]
-        batch_size = state.shape[1]
         features = self.encode_batch(grid, state)
-        value_steps = features.new_empty((time_steps, batch_size))
-        entropy_steps = features.new_empty((time_steps, batch_size))
-        logprob_steps = features.new_empty((time_steps, batch_size))
-        hidden = (hidden[0].clone(), hidden[1].clone())
-        reset_flags = episode_starts.any(dim=1).tolist()
-        segment_start = 0
-        while segment_start < time_steps:
-            hidden = self.mask_hidden(hidden, episode_starts[segment_start])
-            segment_end = segment_start + 1
-            while segment_end < time_steps and not reset_flags[segment_end]:
-                segment_end += 1
+        latent = self.policy_head(features.reshape(-1, features.shape[-1]))
+        logits = self.actor(latent).reshape(*features.shape[:-1], self.action_dim)
+        values = self.critic(latent).squeeze(-1).reshape(*features.shape[:-1])
+        dist = Categorical(logits=logits)
+        return dist.log_prob(actions), values, dist.entropy()
 
-            output, hidden = self.lstm(features[segment_start:segment_end], hidden)
-            latent = output.reshape(-1, output.shape[-1])
-            logits = self.actor(latent).reshape(segment_end - segment_start, batch_size, self.action_dim)
-            values = self.critic(latent).squeeze(-1).reshape(segment_end - segment_start, batch_size)
-            dist = Categorical(logits=logits)
-            value_steps[segment_start:segment_end] = values
-            entropy_steps[segment_start:segment_end] = dist.entropy()
-            logprob_steps[segment_start:segment_end] = dist.log_prob(actions[segment_start:segment_end])
-            segment_start = segment_end
-
-        return logprob_steps, value_steps, entropy_steps
+    def evaluate_actions(
+        self,
+        grid: torch.Tensor,
+        state: torch.Tensor,
+        actions: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        features = self.encode_batch(grid, state)
+        latent = self.policy_head(features)
+        logits = self.actor(latent)
+        values = self.critic(latent).squeeze(-1)
+        dist = Categorical(logits=logits)
+        return dist.log_prob(actions), values, dist.entropy()
 
 
 class BoatInferenceWrapper(nn.Module):
@@ -161,8 +213,7 @@ class BoatInferenceWrapper(nn.Module):
         hidden = (hidden_h, hidden_c)
         hidden = self.policy.mask_hidden(hidden, episode_start > 0.5)
         features = self.policy.encode_batch(grid, state)
-        output, hidden = self.policy.lstm(features.unsqueeze(0), hidden)
-        latent = output.squeeze(0)
+        latent = self.policy.policy_head(features)
         logits = self.policy.actor(latent)
         values = self.policy.critic(latent).squeeze(-1)
         return logits, values, hidden[0], hidden[1]

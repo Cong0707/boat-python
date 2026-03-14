@@ -36,6 +36,7 @@ DEFAULT_SIM_PORT = 45999
 DEFAULT_LIVE_PREVIEW_PATH = ARTIFACTS_DIR / "live_preview.json"
 DEFAULT_REPLAY_PATH = ARTIFACTS_DIR / "live_replay.json"
 SIMULATOR_START_HINT = r"D:\Develop\Minecraft\boat"
+STATIC_VERSION_TOKEN = "__WORKBENCH_STATIC_VERSION__"
 
 TRAIN_OPTION_KEYS = (
     "updates",
@@ -49,6 +50,9 @@ TRAIN_OPTION_KEYS = (
     "ent_coef",
     "vf_coef",
     "max_grad_norm",
+    "model_count",
+    "hidden_size",
+    "encoder_dim",
     "save_every",
     "replay_every_updates",
 )
@@ -73,6 +77,18 @@ def _is_within(path: Path, directory: Path) -> bool:
 def _ensure_project_dirs() -> None:
     for directory in (TRACK_DIRS[0], ARTIFACTS_DIR, CHECKPOINTS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
+
+
+def _static_version() -> str:
+    latest_mtime_ns = 0
+    for path in STATIC_DIR.rglob("*"):
+        if not path.is_file():
+            continue
+        try:
+            latest_mtime_ns = max(latest_mtime_ns, path.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return str(latest_mtime_ns or time.time_ns())
 
 
 def _probe_simulator(host: str, port: int, *, timeout: float = 1.0) -> dict[str, Any]:
@@ -273,10 +289,9 @@ class TrainingManager:
                 self.stop_request_path.unlink()
             self.clear_artifacts()
 
-            resume_latest = bool(options.get("resume_latest", True))
+            resume_latest = bool(options.get("resume_latest", False))
             explicit_resume = str(options.get("resume_checkpoint") or "").strip() or None
-            latest_checkpoint = self._latest_checkpoint()
-            self.resume_checkpoint = explicit_resume if explicit_resume else (latest_checkpoint if resume_latest else None)
+            self.resume_checkpoint = explicit_resume
 
             command = [
                 sys.executable,
@@ -303,6 +318,8 @@ class TrainingManager:
             ]
             if self.resume_checkpoint:
                 command.extend(["--resume-checkpoint", self.resume_checkpoint])
+            elif resume_latest:
+                command.append("--resume-latest")
             for key in TRAIN_OPTION_KEYS:
                 value = options.get(key)
                 if value is None or value == "" or value is False:
@@ -390,6 +407,8 @@ class TrainingManager:
     def _latest_checkpoint(self) -> str | None:
         candidates = sorted(self.checkpoint_dir.glob("*.pt"))
         if not candidates:
+            candidates = sorted(self.checkpoint_dir.rglob("*.pt"))
+        if not candidates:
             return None
         latest = max(candidates, key=lambda path: path.stat().st_mtime)
         return _project_relpath(latest)
@@ -398,6 +417,7 @@ class TrainingManager:
 class InteractiveSessionManager:
     def __init__(self) -> None:
         self.client: BoatSimClient | None = None
+        self.track: dict[str, Any] | None = None
         self.track_path: str | None = None
         self.net_profile_path: str | None = None
         self.simulator_host: str | None = None
@@ -412,6 +432,7 @@ class InteractiveSessionManager:
         simulator_host: str,
         simulator_port: int,
         track_path: Path,
+        track: dict[str, Any],
         net_profile_path: Path,
         env_index: int,
     ) -> dict[str, Any]:
@@ -432,6 +453,7 @@ class InteractiveSessionManager:
                 raise
 
             self.client = client
+            self.track = copy.deepcopy(track)
             self.track_path = _project_relpath(track_path)
             self.net_profile_path = _project_relpath(net_profile_path)
             self.simulator_host = simulator_host
@@ -464,6 +486,7 @@ class InteractiveSessionManager:
                 except Exception:
                     pass
             self.client = None
+            self.track = None
             self.last_frame = None
             self.track_path = None
             self.net_profile_path = None
@@ -475,6 +498,7 @@ class InteractiveSessionManager:
     def status(self) -> dict[str, Any]:
         return {
             "active": self.client is not None,
+            "track": copy.deepcopy(self.track),
             "track_path": self.track_path,
             "net_profile_path": self.net_profile_path,
             "simulator_host": self.simulator_host,
@@ -598,7 +622,7 @@ class WorkbenchState:
         return self.training.replay()
 
     def start_training(self, body: dict[str, Any]) -> dict[str, Any]:
-        track_path = self._materialize_track_source(body, purpose="training")
+        track_path, _track = self._materialize_track_source(body, purpose="training")
         net_profile_path = _resolve_json_path(
             str(body.get("net_profile_path") or "examples/net_profile_low_latency.json"),
             allowed_dirs=NET_PROFILE_DIRS,
@@ -615,7 +639,7 @@ class WorkbenchState:
         )
 
     def start_interactive(self, body: dict[str, Any]) -> dict[str, Any]:
-        track_path = self._materialize_track_source(body, purpose="interactive")
+        track_path, track = self._materialize_track_source(body, purpose="interactive")
         net_profile_path = _resolve_json_path(
             str(body.get("net_profile_path") or "examples/net_profile_low_latency.json"),
             allowed_dirs=NET_PROFILE_DIRS,
@@ -625,11 +649,12 @@ class WorkbenchState:
             simulator_host=self.simulator_host,
             simulator_port=self.simulator_port,
             track_path=track_path,
+            track=track,
             net_profile_path=net_profile_path,
             env_index=env_index,
         )
 
-    def _materialize_track_source(self, body: dict[str, Any], *, purpose: str) -> Path:
+    def _materialize_track_source(self, body: dict[str, Any], *, purpose: str) -> tuple[Path, dict[str, Any]]:
         if "track" in body and body["track"] is not None:
             normalized = normalize_track(body["track"])
             validation = validate_track(normalized)
@@ -641,12 +666,14 @@ class WorkbenchState:
                 else self.paths.temp_interactive_track_path
             )
             temp_path.write_text(json.dumps(normalized, indent=2, ensure_ascii=False), encoding="utf-8")
-            return temp_path
+            return temp_path, normalized
 
         rel_path = str(body.get("track_path") or body.get("path") or "").strip()
         if not rel_path:
             raise RuntimeError("必须提供赛道路径或内联赛道。")
-        return _resolve_json_path(rel_path, allowed_dirs=TRACK_DIRS)
+        track_path = _resolve_json_path(rel_path, allowed_dirs=TRACK_DIRS)
+        track = normalize_track(json.loads(track_path.read_text(encoding="utf-8")))
+        return track_path, track
 
 
 WORKBENCH_STATE: WorkbenchState | None = None
@@ -784,11 +811,18 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if not _is_within(file_path, STATIC_DIR) or not file_path.exists() or file_path.is_dir():
             file_path = STATIC_DIR / "index.html"
 
-        payload = file_path.read_bytes()
+        if file_path.suffix.lower() == ".html":
+            html = file_path.read_text(encoding="utf-8")
+            payload = html.replace(STATIC_VERSION_TOKEN, _static_version()).encode("utf-8")
+        else:
+            payload = file_path.read_bytes()
         content_type, _ = mimetypes.guess_type(str(file_path))
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type or "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -797,6 +831,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         self.end_headers()
         self.wfile.write(data)
 

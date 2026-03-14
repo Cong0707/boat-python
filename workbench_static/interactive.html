@@ -4,9 +4,9 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>冰船 AI 交互调试</title>
-    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/styles.css?v=__WORKBENCH_STATIC_VERSION__">
   </head>
-  <body data-page="interactive">
+  <body data-page="interactive" data-static-version="__WORKBENCH_STATIC_VERSION__">
     <div class="page-shell">
       <header class="topbar">
         <div class="title-block">
@@ -59,10 +59,13 @@
         </aside>
 
         <section class="work-panel">
-          <div class="work-toolbar">
-            <h2>观测预览</h2>
-          </div>
-          <canvas id="interactivePatchCanvas" class="summary-canvas" width="320" height="320"></canvas>
+          <section class="panel preview-panel">
+            <div class="work-toolbar preview-toolbar">
+              <h2>观测窗口</h2>
+              <div id="patchInfo" class="canvas-stats">策略当前的局部采样窗口</div>
+            </div>
+            <canvas id="interactivePatchCanvas" class="summary-canvas" width="320" height="320"></canvas>
+          </section>
           <pre id="controlOutput" class="log-output">W: 前进
 S: 后退
 A: 左转
@@ -71,7 +74,7 @@ R: 重置当前会话</pre>
         </section>
       </main>
     </div>
-    <script src="/shared.js" defer></script>
-    <script src="/interactive.js" defer></script>
+    <script src="/shared.js?v=__WORKBENCH_STATIC_VERSION__" defer></script>
+    <script src="/interactive.js?v=__WORKBENCH_STATIC_VERSION__" defer></script>
   </body>
 </html>

@@ -18,6 +18,7 @@ const dom = {
   interactiveMessage: document.getElementById("interactiveMessage"),
   interactiveSummary: document.getElementById("interactiveSummary"),
   interactivePatchCanvas: document.getElementById("interactivePatchCanvas"),
+  patchInfo: document.getElementById("patchInfo"),
 };
 
 const state = {
@@ -27,6 +28,7 @@ const state = {
   interactiveStatus: null,
   interactiveFrame: null,
   interactiveActive: false,
+  trackPreview: null,
   keyMask: 0,
   poller: null,
   stepTimer: null,
@@ -45,6 +47,9 @@ function bindEvents() {
   dom.startInteractiveButton.addEventListener("click", () => void startInteractive());
   dom.resetInteractiveButton.addEventListener("click", () => void resetInteractive());
   dom.stopInteractiveButton.addEventListener("click", () => void stopInteractive());
+  dom.trackSourceSelect.addEventListener("change", () => {
+    void syncTrackPreview(false);
+  });
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
@@ -59,6 +64,7 @@ async function bootstrap() {
     applyStatus(status);
     populateTrackSources();
     populateNetProfiles();
+    await syncTrackPreview(false);
     renderInteractiveSummary();
     if (state.interactiveActive) {
       scheduleStep(true);
@@ -87,6 +93,7 @@ async function refreshSources(showMessage) {
     applyStatus(status);
     populateTrackSources();
     populateNetProfiles();
+    await syncTrackPreview(false);
     if (showMessage) {
       dom.interactiveMessage.textContent = "赛道与配置列表已刷新。";
     }
@@ -103,6 +110,9 @@ async function pollStatus() {
     applyStatus(status);
     populateTrackSources();
     populateNetProfiles();
+    if (!state.interactiveActive) {
+      await syncTrackPreview(false);
+    }
     renderInteractiveSummary();
     if (state.interactiveActive && !state.stepTimer && !state.stepping) {
       scheduleStep(false);
@@ -118,6 +128,9 @@ function applyStatus(status) {
   state.netProfiles = status.net_profiles || [];
   state.interactiveStatus = status.interactive || null;
   state.interactiveActive = Boolean(state.interactiveStatus && state.interactiveStatus.active);
+  if (state.interactiveStatus && state.interactiveStatus.track) {
+    state.trackPreview = state.interactiveStatus.track;
+  }
   state.interactiveFrame = state.interactiveStatus && state.interactiveStatus.frame ? state.interactiveStatus.frame : state.interactiveFrame;
   if (!state.interactiveActive && (!state.interactiveStatus || !state.interactiveStatus.frame)) {
     state.interactiveFrame = null;
@@ -184,6 +197,9 @@ async function startInteractive() {
     state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/start", body);
     state.interactiveFrame = state.interactiveStatus.frame || null;
     state.interactiveActive = Boolean(state.interactiveStatus.active);
+    if (state.interactiveStatus.track) {
+      state.trackPreview = state.interactiveStatus.track;
+    }
     applyStatus(await Common.apiGet("/api/status"));
     state.keyMask = 0;
     dom.interactiveMessage.textContent = "交互会话已启动。";
@@ -201,6 +217,9 @@ async function resetInteractive() {
   try {
     state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/reset", {});
     state.interactiveFrame = state.interactiveStatus.frame || null;
+    if (state.interactiveStatus.track) {
+      state.trackPreview = state.interactiveStatus.track;
+    }
     applyStatus(await Common.apiGet("/api/status"));
     dom.interactiveMessage.textContent = "交互会话已重置。";
     renderInteractiveSummary();
@@ -224,6 +243,28 @@ async function stopInteractive() {
   state.interactiveActive = false;
   state.interactiveFrame = null;
   renderInteractiveSummary();
+}
+
+async function syncTrackPreview(showMessage) {
+  try {
+    const value = dom.trackSourceSelect.value;
+    if (value === "__editor_draft__") {
+      const draft = Common.loadDraftTrack();
+      state.trackPreview = draft && draft.track ? draft.track : null;
+    } else if (value) {
+      const payload = await Common.apiGet(`/api/tracks?path=${encodeURIComponent(value)}`);
+      state.trackPreview = payload.track || null;
+    } else {
+      state.trackPreview = null;
+    }
+    if (!state.interactiveActive) {
+      renderInteractiveSummary();
+    }
+  } catch (error) {
+    if (showMessage) {
+      dom.interactiveMessage.textContent = `读取赛道失败：${Common.formatError(error)}`;
+    }
+  }
 }
 
 function scheduleStep(immediate) {
@@ -276,20 +317,22 @@ function buildTrackSourceBody() {
 }
 
 function renderInteractiveSummary() {
-  const frame = state.interactiveFrame;
-  if (!frame) {
+  const activeView = buildActiveView();
+  if (!activeView) {
     dom.interactiveSummary.textContent = state.interactiveActive ? "交互会话已启动，等待状态..." : "交互会话未启动。";
     if (!state.interactiveActive) {
       Common.clearPatchCanvas(state.patchCtx, dom.interactivePatchCanvas, "交互预览未启动");
+      dom.patchInfo.textContent = "策略当前的局部采样窗口";
     }
     return;
   }
-  const info = frame.info || {};
-  const boat = info.state || {};
+  renderInteractivePatch(activeView);
+  const info = activeView.info || {};
+  const boat = activeView.boat || {};
   const lines = [
     `输入动作=${Common.actionMaskLabel(state.keyMask)}`,
-    `奖励=${Common.formatMaybeNumber(frame.reward, 3)}`,
-    `结束=${Boolean(frame.done)}`,
+    `奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`,
+    `结束=${Boolean(activeView.done)}`,
     `结束原因=${info.terminal_reason || "运行中"}`,
     `步进 Tick=${info.ticks ?? "-"}`,
     `进度=${Common.formatMaybeNumber(info.progress, 3)}`,
@@ -299,10 +342,58 @@ function renderInteractiveSummary() {
     `朝向=${Common.formatMaybeNumber(boat.yaw_deg, 2)}`,
   ];
   dom.interactiveSummary.textContent = lines.join("\n");
-  Common.drawPatchCanvas(state.patchCtx, dom.interactivePatchCanvas, frame.obs && frame.obs.grid, {
+}
+
+function buildActiveView() {
+  const frame = state.interactiveFrame;
+  const track = state.interactiveStatus && state.interactiveStatus.track ? state.interactiveStatus.track : state.trackPreview;
+  if (!frame || !track) {
+    return null;
+  }
+  return {
+    mode: "interactive",
+    label: "交互预览",
+    track,
+    obs: frame.obs || null,
+    info: frame.info || {},
+    boat: extractBoatState(frame.info),
+    reward: frame.reward,
+    done: frame.done,
+    actionMask: frame.action_mask ?? frame.action ?? state.keyMask,
+    actionIndex: frame.action_index,
+    timestamp: Number(frame.timestamp || 0),
+  };
+}
+
+function renderInteractivePatch(activeView) {
+  if (!activeView || !activeView.obs || !activeView.obs.grid) {
+    Common.clearPatchCanvas(state.patchCtx, dom.interactivePatchCanvas, "交互预览未启动");
+    dom.patchInfo.textContent = "策略当前的局部采样窗口";
+    return;
+  }
+  const patchBoat = activeView.boat || null;
+  Common.drawPatchCanvas(state.patchCtx, dom.interactivePatchCanvas, activeView.obs.grid, {
     accent: "#d0612a",
-    title: "交互预览",
+    title: activeView.label,
+    yawDeg: patchBoat ? patchBoat.yaw_deg : null,
+    boat: patchBoat,
+    track: activeView.track,
+    cellWorldSize: Number(activeView.info && activeView.info.observation_cell_world_size) || null,
   });
+  dom.patchInfo.textContent =
+    `${activeView.label} | 8x8区块路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
+}
+
+function extractBoatState(info) {
+  const boat = info && info.state ? info.state : {};
+  return {
+    x: Number(boat.x || 0),
+    z: Number(boat.z || 0),
+    vx: Number(boat.vx || 0),
+    vz: Number(boat.vz || 0),
+    yaw_deg: Common.normalizeYawDegrees(boat.yaw_deg || 0),
+    yaw_velocity: Number(boat.yaw_velocity || 0),
+  };
 }
 
 function shouldCaptureGameKey(event) {

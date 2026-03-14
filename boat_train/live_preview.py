@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -9,6 +10,81 @@ from urllib import request as urllib_request
 
 if TYPE_CHECKING:
     import torch
+
+
+class _LatestPayloadPublisher:
+    def __init__(
+        self,
+        *,
+        output_path: Path,
+        publish_url: str | None,
+        http_timeout_seconds: float,
+        label: str,
+    ) -> None:
+        self.output_path = output_path
+        self.publish_url = publish_url
+        self.http_timeout_seconds = max(0.05, float(http_timeout_seconds))
+        self.label = label
+        self.last_error_at = 0.0
+        self._pending: bytes | None = None
+        self._closed = False
+        self._condition = threading.Condition()
+        self._worker = threading.Thread(target=self._run, name=f"{label}_publisher", daemon=True)
+        self._worker.start()
+
+    def submit(self, payload_bytes: bytes) -> None:
+        with self._condition:
+            if self._closed:
+                return
+            self._pending = payload_bytes
+            self._condition.notify()
+
+    def close(self) -> None:
+        with self._condition:
+            self._closed = True
+            self._condition.notify_all()
+        self._worker.join(timeout=1.0)
+
+    def _run(self) -> None:
+        while True:
+            with self._condition:
+                while self._pending is None and not self._closed:
+                    self._condition.wait()
+                if self._pending is None and self._closed:
+                    return
+                payload_bytes = self._pending
+                self._pending = None
+            if payload_bytes is None:
+                continue
+            self._deliver(payload_bytes)
+
+    def _deliver(self, payload_bytes: bytes) -> None:
+        if self.publish_url:
+            request = urllib_request.Request(
+                self.publish_url,
+                data=payload_bytes,
+                headers={"Content-Type": "application/json; charset=utf-8"},
+                method="POST",
+            )
+            try:
+                with urllib_request.urlopen(request, timeout=self.http_timeout_seconds):
+                    return
+            except (OSError, urllib_error.URLError) as exc:
+                self._log_error(exc)
+                return
+
+        temp_path = self.output_path.with_suffix(self.output_path.suffix + ".tmp")
+        try:
+            temp_path.write_bytes(payload_bytes)
+            temp_path.replace(self.output_path)
+        except OSError as exc:
+            self._log_error(exc)
+
+    def _log_error(self, exc: Exception) -> None:
+        now = time.time()
+        if now - self.last_error_at >= 5.0:
+            self.last_error_at = now
+            print(f"{self.label}_publish_failed target={self.publish_url or self.output_path} error={exc}")
 
 
 class LivePreviewWriter:
@@ -28,9 +104,24 @@ class LivePreviewWriter:
         self.publish_url = publish_url
         self.http_timeout_seconds = max(0.05, float(http_timeout_seconds))
         self.last_write_at = 0.0
-        self.last_error_at = 0.0
         self._track_sent = False
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._publisher = _LatestPayloadPublisher(
+            output_path=self.output_path,
+            publish_url=self.publish_url,
+            http_timeout_seconds=self.http_timeout_seconds,
+            label="live_preview",
+        )
+
+    def _resolve_obs_index(self, obs: dict[str, "torch.Tensor"]) -> int:
+        batch_size = int(obs["grid"].shape[0]) if obs and "grid" in obs else 0
+        if batch_size <= 1:
+            return 0
+        return max(0, min(self.env_index, batch_size - 1))
+
+    def should_publish(self, now: float | None = None) -> bool:
+        current_time = time.time() if now is None else float(now)
+        return current_time - self.last_write_at >= self.interval_seconds
 
     def publish(
         self,
@@ -45,21 +136,25 @@ class LivePreviewWriter:
         global_step: int,
         episode_return: float,
         steps_per_second: float | None,
+        population: list[dict[str, Any]] | None = None,
+        model_index: int | None = None,
+        population_size: int | None = None,
         timings: dict[str, float] | None = None,
         terminal_reason: str | None = None,
-    ) -> None:
+    ) -> bool:
         now = time.time()
         if now - self.last_write_at < self.interval_seconds:
-            return
+            return False
         self.last_write_at = now
+        obs_index = self._resolve_obs_index(obs)
 
         payload = {
             "source": "train.py",
             "timestamp": now,
             "env_index": self.env_index,
             "obs": {
-                "grid": obs["grid"][self.env_index].tolist(),
-                "state": obs["state"][self.env_index].tolist(),
+                "grid": obs["grid"][obs_index].tolist(),
+                "state": obs["state"][obs_index].tolist(),
             },
             "reward": float(reward),
             "done": bool(done),
@@ -74,6 +169,12 @@ class LivePreviewWriter:
                 "steps_per_second": None if steps_per_second is None else float(steps_per_second),
             },
         }
+        if population:
+            payload["population"] = [dict(item) for item in population]
+        if model_index is not None:
+            payload["training"]["model_index"] = int(model_index)
+        if population_size is not None:
+            payload["training"]["population_size"] = int(population_size)
         if timings:
             payload["training"]["timings"] = {key: float(value) for key, value in timings.items()}
         if terminal_reason is not None:
@@ -81,31 +182,12 @@ class LivePreviewWriter:
         if not self.publish_url or not self._track_sent:
             payload["track"] = self.track_meta
 
-        if self.publish_url:
-            self._post_payload(payload)
-            self._track_sent = True
-            return
-        temp_path = self.output_path.with_suffix(self.output_path.suffix + ".tmp")
-        temp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        temp_path.replace(self.output_path)
+        self._publisher.submit(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         self._track_sent = True
+        return True
 
-    def _post_payload(self, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        request = urllib_request.Request(
-            self.publish_url,
-            data=data,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        try:
-            with urllib_request.urlopen(request, timeout=self.http_timeout_seconds):
-                return
-        except (OSError, urllib_error.URLError) as exc:
-            now = time.time()
-            if now - self.last_error_at >= 5.0:
-                self.last_error_at = now
-                print(f"live_preview_publish_failed url={self.publish_url} error={exc}")
+    def close(self) -> None:
+        self._publisher.close()
 
 
 class ReplayRecorder:
@@ -130,8 +212,21 @@ class ReplayRecorder:
         self.frames: list[dict[str, Any]] = []
         self.trigger_update: int | None = None
         self.started_at: float | None = None
-        self.last_error_at = 0.0
+        self.active_model_index: int | None = None
+        self.active_population_size: int | None = None
         self.output_path.parent.mkdir(parents=True, exist_ok=True)
+        self._publisher = _LatestPayloadPublisher(
+            output_path=self.output_path,
+            publish_url=self.publish_url,
+            http_timeout_seconds=self.http_timeout_seconds,
+            label="replay",
+        )
+
+    def _resolve_obs_index(self, obs: dict[str, "torch.Tensor"]) -> int:
+        batch_size = int(obs["grid"].shape[0]) if obs and "grid" in obs else 0
+        if batch_size <= 1:
+            return 0
+        return max(0, min(self.env_index, batch_size - 1))
 
     def maybe_arm(self, update: int) -> None:
         if self.every_updates <= 0 or self.recording or self.armed:
@@ -147,12 +242,16 @@ class ReplayRecorder:
         info: dict[str, Any],
         update: int,
         global_step: int,
+        model_index: int | None = None,
+        population_size: int | None = None,
     ) -> None:
         if not self.armed or self.recording:
             return
         self.armed = False
         self.recording = True
         self.started_at = time.time()
+        self.active_model_index = None if model_index is None else int(model_index)
+        self.active_population_size = None if population_size is None else int(population_size)
         self.frames = [
             self._frame_payload(
                 obs=obs,
@@ -213,6 +312,7 @@ class ReplayRecorder:
     ) -> dict[str, Any]:
         ticks = info.get("ticks")
         sim_time_ms = None if ticks is None else float(ticks) * 50.0
+        obs_index = self._resolve_obs_index(obs)
         return {
             "index": len(self.frames),
             "timestamp": time.time(),
@@ -225,10 +325,12 @@ class ReplayRecorder:
             "action_index": None if action_index is None else int(action_index),
             "action_mask": None if action_mask is None else int(action_mask),
             "episode_return": float(episode_return),
+            "model_index": self.active_model_index,
+            "population_size": self.active_population_size,
             "info": dict(info),
             "obs": {
-                "grid": obs["grid"][self.env_index].tolist(),
-                "state": obs["state"][self.env_index].tolist(),
+                "grid": obs["grid"][obs_index].tolist(),
+                "state": obs["state"][obs_index].tolist(),
             },
         }
 
@@ -243,35 +345,20 @@ class ReplayRecorder:
             "episode_return": float(episode_return),
             "terminal_reason": info.get("terminal_reason"),
             "frame_count": len(self.frames),
+            "model_index": self.active_model_index,
+            "population_size": self.active_population_size,
             "frames": self.frames,
         }
-        if self.publish_url:
-            self._post_payload(payload)
-        else:
-            temp_path = self.output_path.with_suffix(self.output_path.suffix + ".tmp")
-            temp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-            temp_path.replace(self.output_path)
+        self._publisher.submit(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         self.frames = []
         self.recording = False
         self.started_at = None
+        self.active_model_index = None
+        self.active_population_size = None
         self.next_trigger_update = int(update) + self.every_updates if self.every_updates > 0 else None
 
-    def _post_payload(self, payload: dict[str, Any]) -> None:
-        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        request = urllib_request.Request(
-            self.publish_url,
-            data=data,
-            headers={"Content-Type": "application/json; charset=utf-8"},
-            method="POST",
-        )
-        try:
-            with urllib_request.urlopen(request, timeout=self.http_timeout_seconds):
-                return
-        except (OSError, urllib_error.URLError) as exc:
-            now = time.time()
-            if now - self.last_error_at >= 5.0:
-                self.last_error_at = now
-                print(f"replay_publish_failed url={self.publish_url} error={exc}")
+    def close(self) -> None:
+        self._publisher.close()
 
 
 def load_json_artifact(path: str | Path) -> dict[str, Any] | None:

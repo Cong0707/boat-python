@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from boat_train.model import BoatInferenceWrapper, BoatPolicy
+from boat_train.model import BoatInferenceWrapper, BoatPolicy, checkpoint_model_config
 
 
 def parse_args() -> argparse.Namespace:
@@ -21,13 +21,17 @@ def main() -> None:
     device = torch.device(args.device)
     checkpoint = torch.load(args.checkpoint, map_location=device)
     schema = checkpoint["schema"]
+    model_config = checkpoint_model_config(schema)
 
     policy = BoatPolicy(
         grid_channels=int(schema["grid_channels"]),
         state_dim=int(schema["state_features"]),
         action_dim=int(schema["action_space"]),
+        hidden_size=model_config["hidden_size"],
+        encoder_dim=model_config["encoder_dim"],
     ).to(device)
     policy.load_state_dict(checkpoint["model_state_dict"])
+    policy.prepare_for_device()
     policy.eval()
 
     wrapper = BoatInferenceWrapper(policy).to(device)
