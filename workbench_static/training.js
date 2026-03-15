@@ -486,10 +486,20 @@ function renderPatch(activeView) {
     boat: patchBoat,
     track: activeView.track,
     gridSize: Number(activeView.obs && activeView.obs.grid_size) || null,
-    cellWorldSize: Number(activeView.info && activeView.info.observation_cell_world_size) || null,
+    gridHeight: Number(activeView.obs && activeView.obs.grid_height) || null,
+    gridWidth: Number(activeView.obs && activeView.obs.grid_width) || null,
+    observationLayout: activeView.info && activeView.info.observation_layout,
+    scanMaxDistance: Number(activeView.info && activeView.info.scan_max_distance_tiles) || 30,
+    forwardMarkerValue: Number(activeView.info && activeView.info.scan_forward_marker_value),
+    rearMarkerValue: Number(activeView.info && activeView.info.scan_rear_marker_value),
   });
+  const layout = activeView.info && typeof activeView.info.observation_layout === "string" && activeView.info.observation_layout.startsWith("scan_")
+    ? "低维距离环扫描"
+    : activeView.info && activeView.info.observation_layout === "32x32_radar360"
+      ? "32x32 360°雷达路况"
+      : "局部路线观测";
   dom.patchInfo.textContent =
-    `${activeView.label} | 32x32局部路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
+    `${activeView.label} | ${layout} | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
 }
 
 function renderMap(activeView) {
@@ -591,9 +601,9 @@ function renderTrainingSummary(activeView) {
   if (info.heading_error_deg !== undefined) {
     lines.push(`方向误差=${Common.formatMaybeNumber(info.heading_error_deg, 1)}°`);
   }
-  if (info.speed_reward !== undefined || info.center_reward !== undefined) {
+  if (info.speed_reward !== undefined || info.center_reward !== undefined || info.drift_reward !== undefined) {
     lines.push(
-      `奖励分量=速度 ${Common.formatMaybeNumber(info.speed_reward, 3)} / 中线 ${Common.formatMaybeNumber(info.center_reward, 3)}`
+      `奖励分量=速度 ${Common.formatMaybeNumber(info.speed_reward, 3)} / 中线 ${Common.formatMaybeNumber(info.center_reward, 3)} / 漂移 ${Common.formatMaybeNumber(info.drift_reward, 3)}`
     );
   }
   if (info.reverse_penalty !== undefined || info.stop_penalty !== undefined || info.spin_penalty !== undefined) {
@@ -601,13 +611,18 @@ function renderTrainingSummary(activeView) {
       `惩罚分量=反向 ${Common.formatMaybeNumber(info.reverse_penalty, 3)} / 停止 ${Common.formatMaybeNumber(info.stop_penalty, 3)} / 转圈 ${Common.formatMaybeNumber(info.spin_penalty, 3)}`
     );
   }
-  if (info.heading_penalty !== undefined || info.u_turn_penalty !== undefined || info.yaw_speed_penalty !== undefined) {
+  if (info.heading_penalty !== undefined || info.u_turn_penalty !== undefined || info.yaw_speed_penalty !== undefined || info.heading_bonus !== undefined) {
     lines.push(
-      `转向惩罚=方向 ${Common.formatMaybeNumber(info.heading_penalty, 3)} / 掉头 ${Common.formatMaybeNumber(info.u_turn_penalty, 3)} / 角速度 ${Common.formatMaybeNumber(info.yaw_speed_penalty, 3)}`
+      `朝向项=奖励 ${Common.formatMaybeNumber(info.heading_bonus, 3)} / 惩罚 ${Common.formatMaybeNumber(info.heading_penalty, 3)} / 掉头 ${Common.formatMaybeNumber(info.u_turn_penalty, 3)} / 角速度 ${Common.formatMaybeNumber(info.yaw_speed_penalty, 3)}`
     );
   }
   if (info.straight_turn_penalty !== undefined) {
     lines.push(`直道转向惩罚=${Common.formatMaybeNumber(info.straight_turn_penalty, 3)} | 赛道转角=${Common.formatMaybeNumber(info.track_turn_angle_deg, 1)}°`);
+  }
+  if (info.scan_bins !== undefined || info.scan_max_distance_tiles !== undefined) {
+    lines.push(
+      `扫描观测=${info.scan_bins ?? "-"} bins / 最大墙距 ${Common.formatMaybeNumber(info.scan_max_distance_tiles, 1)} / 前标 ${Common.formatMaybeNumber(info.scan_forward_marker_value, 0)} / 后标 ${Common.formatMaybeNumber(info.scan_rear_marker_value, 0)}`
+    );
   }
   lines.push(`朝向=${Common.formatMaybeNumber(boat.yaw_deg, 2)}`);
   if (activeView.mode === "live") {

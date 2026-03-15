@@ -210,11 +210,100 @@
   }
 
   function drawPatchCanvas(ctx, canvas, grid, options = {}) {
+    if (isScanObservation(grid, options)) {
+      drawScanCanvas(ctx, canvas, grid, options);
+      return;
+    }
     if (options.track && options.boat) {
       drawTrackPatchCanvas(ctx, canvas, grid, options);
       return;
     }
     drawPatchGridCanvas(ctx, canvas, grid, options);
+  }
+
+  function isScanObservation(grid, options = {}) {
+    if (typeof options.observationLayout === "string" && options.observationLayout.startsWith("scan_")) {
+      return true;
+    }
+    const gridHeight = Number(options.gridHeight || 0);
+    const gridWidth = Number(options.gridWidth || 0);
+    return gridHeight === 1 && gridWidth >= 180;
+  }
+
+  function drawScanCanvas(ctx, canvas, grid, options = {}) {
+    const width = canvas.width;
+    const height = canvas.height;
+    const scanRow = Array.isArray(grid) && Array.isArray(grid[0]) && Array.isArray(grid[0][0]) ? grid[0][0] : null;
+    if (!Array.isArray(scanRow) || !scanRow.length) {
+      clearPatchCanvas(ctx, canvas, options.title || "暂无扫描观测");
+      return;
+    }
+    const maxDistance = Math.max(1, Number(options.scanMaxDistance || 30));
+    const forwardMarkerValue = Number.isFinite(Number(options.forwardMarkerValue)) ? Number(options.forwardMarkerValue) : 31;
+    const rearMarkerValue = Number.isFinite(Number(options.rearMarkerValue)) ? Number(options.rearMarkerValue) : -1;
+    const centerX = width * 0.5;
+    const centerY = height * 0.5;
+    const radius = Math.min(width, height) * 0.38;
+
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "#121820";
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.strokeStyle = "rgba(255,255,255,0.08)";
+    ctx.lineWidth = 1;
+    for (const ratio of [0.33, 0.66, 1.0]) {
+      ctx.beginPath();
+      ctx.arc(centerX, centerY, radius * ratio, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.moveTo(centerX, centerY - radius);
+    ctx.lineTo(centerX, centerY + radius);
+    ctx.moveTo(centerX - radius, centerY);
+    ctx.lineTo(centerX + radius, centerY);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(123, 214, 255, 0.92)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    scanRow.forEach((rawValue, index) => {
+      const numeric = Number(rawValue);
+      const distance = numeric >= 0 && numeric <= maxDistance ? numeric : maxDistance;
+      const angle = (index / scanRow.length) * Math.PI * 2 - Math.PI;
+      const scaled = (distance / maxDistance) * radius;
+      const x = centerX + Math.sin(angle) * scaled;
+      const y = centerY - Math.cos(angle) * scaled;
+      if (index === 0) {
+        ctx.moveTo(x, y);
+      } else {
+        ctx.lineTo(x, y);
+      }
+    });
+    ctx.closePath();
+    ctx.stroke();
+
+    for (let index = 0; index < scanRow.length; index += 1) {
+      const numeric = Number(scanRow[index]);
+      if (numeric !== forwardMarkerValue && numeric !== rearMarkerValue) {
+        continue;
+      }
+      const angle = (index / scanRow.length) * Math.PI * 2 - Math.PI;
+      const markerColor = numeric === forwardMarkerValue ? "#5edc79" : "#e15a5a";
+      const inner = radius * 0.1;
+      const outer = radius * 1.05;
+      ctx.strokeStyle = markerColor;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(centerX + Math.sin(angle) * inner, centerY - Math.cos(angle) * inner);
+      ctx.lineTo(centerX + Math.sin(angle) * outer, centerY - Math.cos(angle) * outer);
+      ctx.stroke();
+    }
+
+    ctx.fillStyle = "rgba(255,255,255,0.86)";
+    ctx.font = "12px Consolas, monospace";
+    ctx.fillText(`前=31`, 12, 18);
+    ctx.fillText(`后=-1`, 12, 34);
+    ctx.fillText(`墙距 0-${maxDistance}`, 12, 50);
   }
 
   function drawPatchGridCanvas(ctx, canvas, grid, options = {}) {

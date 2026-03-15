@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 import copy
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
@@ -35,7 +35,7 @@ class PolicyWorker:
     grad_scaler: torch.cuda.amp.GradScaler | torch.amp.GradScaler | None
     hidden: tuple[torch.Tensor, torch.Tensor]
     episode_start: torch.Tensor
-    recent_episode_returns: deque[float] = field(default_factory=lambda: deque(maxlen=32))
+    best_episode_distance: float | None = None
     completed_episodes: int = 0
 
     @property
@@ -51,14 +51,11 @@ class PolicyWorker:
     def slice_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
         return tensor[self.env_start : self.env_stop]
 
-    def note_episode_return(self, episode_return: float) -> None:
-        self.recent_episode_returns.append(float(episode_return))
+    def note_episode_distance(self, episode_distance: float) -> None:
+        distance = float(episode_distance)
+        if self.best_episode_distance is None or distance > self.best_episode_distance:
+            self.best_episode_distance = distance
         self.completed_episodes += 1
-
-    def recent_return_mean(self) -> float | None:
-        if not self.recent_episode_returns:
-            return None
-        return float(sum(self.recent_episode_returns) / len(self.recent_episode_returns))
 
     def checkpoint_schema(self, env_schema: dict[str, Any], model_config: dict[str, int]) -> dict[str, Any]:
         schema = dict(env_schema)
@@ -74,9 +71,45 @@ class ChampionSnapshot:
     optimizer_state_dict: dict[str, Any]
     model_index: int
     population_size: int
-    best_return: float
+    best_distance: float
     update: int
     total_steps: int
+
+
+def extract_progress_distance(info: dict[str, Any]) -> float | None:
+    raw_value = info.get("progress_distance")
+    if raw_value is None:
+        return None
+    try:
+        return float(raw_value)
+    except (TypeError, ValueError):
+        return None
+
+
+def update_episode_best_distances(
+    episode_best_distances: list[float],
+    infos: list[dict[str, Any]],
+) -> None:
+    for env_index, info in enumerate(infos):
+        if env_index >= len(episode_best_distances):
+            break
+        progress_distance = extract_progress_distance(info)
+        if progress_distance is None:
+            continue
+        if progress_distance > episode_best_distances[env_index]:
+            episode_best_distances[env_index] = progress_distance
+
+
+def reset_episode_best_distances(
+    episode_best_distances: list[float],
+    infos: list[dict[str, Any]],
+    reset_mask: torch.Tensor,
+) -> None:
+    for env_index, should_reset in enumerate(reset_mask.tolist()):
+        if not should_reset:
+            continue
+        progress_distance = extract_progress_distance(infos[env_index])
+        episode_best_distances[env_index] = 0.0 if progress_distance is None else max(0.0, progress_distance)
 
 
 def parse_args() -> argparse.Namespace:
@@ -97,8 +130,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
     parser.add_argument("--model-count", type=int, default=1, help=argparse.SUPPRESS)
-    parser.add_argument("--hidden-size", type=int, default=192)
-    parser.add_argument("--encoder-dim", type=int, default=96)
+    parser.add_argument("--hidden-size", type=int, default=160)
+    parser.add_argument("--encoder-dim", type=int, default=80)
     parser.add_argument("--checkpoint-dir", default="checkpoints")
     parser.add_argument("--save-every", type=int, default=25)
     parser.add_argument("--live-preview-path", default="artifacts/live_preview.json")
@@ -425,23 +458,23 @@ def prune_checkpoint_tree(checkpoint_root: Path, keep_paths: list[Path]) -> None
                 continue
 
 
-def best_worker_with_return(workers: list[PolicyWorker]) -> tuple[PolicyWorker | None, float | None]:
+def best_worker_with_distance(workers: list[PolicyWorker]) -> tuple[PolicyWorker | None, float | None]:
     best_worker: PolicyWorker | None = None
-    best_return: float | None = None
+    best_distance: float | None = None
     for worker in workers:
-        recent_mean = worker.recent_return_mean()
-        if recent_mean is None:
+        worker_distance = worker.best_episode_distance
+        if worker_distance is None:
             continue
-        if best_return is None or recent_mean > best_return:
-            best_return = recent_mean
+        if best_distance is None or worker_distance > best_distance:
+            best_distance = worker_distance
             best_worker = worker
-    return best_worker, best_return
+    return best_worker, best_distance
 
 
 def capture_champion_snapshot(
     worker: PolicyWorker,
     *,
-    best_return: float,
+    best_distance: float,
     update: int,
     total_steps: int,
 ) -> ChampionSnapshot:
@@ -450,7 +483,7 @@ def capture_champion_snapshot(
         optimizer_state_dict=clone_checkpoint_value_to_cpu(worker.optimizer.state_dict()),
         model_index=int(worker.model_index),
         population_size=int(worker.population_size),
-        best_return=float(best_return),
+        best_distance=float(best_distance),
         update=int(update),
         total_steps=int(total_steps),
     )
@@ -463,13 +496,13 @@ def update_champion_snapshot(
     update: int,
     total_steps: int,
 ) -> ChampionSnapshot | None:
-    best_worker, best_return = best_worker_with_return(workers)
-    if best_worker is None or best_return is None:
+    best_worker, best_distance = best_worker_with_distance(workers)
+    if best_worker is None or best_distance is None:
         return champion_snapshot
-    if champion_snapshot is None or best_return > champion_snapshot.best_return:
+    if champion_snapshot is None or best_distance > champion_snapshot.best_distance:
         return capture_champion_snapshot(
             best_worker,
-            best_return=best_return,
+            best_distance=best_distance,
             update=update,
             total_steps=total_steps,
         )
@@ -497,17 +530,21 @@ def maybe_resume_checkpoint(
     *,
     expected_schema: dict[str, object] | None = None,
     expected_model_config: dict[str, int] | None = None,
-) -> tuple[dict[str, object] | None, int, int]:
+) -> tuple[dict[str, object] | None, int, int, float | None]:
     if not resume_checkpoint:
-        return None, 0, 0
+        return None, 0, 0, None
     checkpoint_path = Path(resume_checkpoint)
     checkpoint = torch.load(checkpoint_path, map_location=device)
     if expected_schema is not None:
         checkpoint_schema = checkpoint.get("schema") or {}
         mismatches: list[str] = []
-        for key in ("grid_channels", "grid_size", "state_features", "action_space"):
+        for key in ("grid_channels", "grid_height", "grid_width", "state_features", "action_space"):
             expected_value = expected_schema.get(key)
+            if expected_value is None and key in {"grid_height", "grid_width"}:
+                expected_value = expected_schema.get("grid_size")
             actual_value = checkpoint_schema.get(key)
+            if actual_value is None and key in {"grid_height", "grid_width"}:
+                actual_value = checkpoint_schema.get("grid_size")
             if expected_value is None or actual_value is None:
                 continue
             if int(actual_value) != int(expected_value):
@@ -531,7 +568,14 @@ def maybe_resume_checkpoint(
     runtime_state = checkpoint.get("runtime_state") or {}
     resume_update = max(0, int(runtime_state.get("update", 0)))
     total_steps = max(0, int(runtime_state.get("total_steps", 0)))
-    return checkpoint, resume_update, total_steps
+    best_distance_raw = runtime_state.get("best_distance")
+    best_distance: float | None = None
+    if best_distance_raw is not None:
+        try:
+            best_distance = float(best_distance_raw)
+        except (TypeError, ValueError):
+            best_distance = None
+    return checkpoint, resume_update, total_steps, best_distance
 
 
 def format_timing_summary(timings: dict[str, float]) -> str:
@@ -688,7 +732,7 @@ def resume_workers(
     device: torch.device,
     expected_schema: dict[str, object],
     expected_model_config: dict[str, int],
-) -> tuple[int, int, list[str]]:
+) -> tuple[int, int, list[str], ChampionSnapshot | None]:
     checkpoint_paths: list[Path | None] = []
     seeded_from_single_checkpoint = False
     checkpoint_root = Path(args.checkpoint_dir)
@@ -716,8 +760,10 @@ def resume_workers(
     resume_updates: set[int] = set()
     total_steps_set: set[int] = set()
     resumed_paths: list[str] = []
+    resumed_best_worker: PolicyWorker | None = None
+    resumed_best_distance: float | None = None
     for worker, checkpoint_path in zip(workers, checkpoint_paths):
-        _, resume_update, total_steps = maybe_resume_checkpoint(
+        _, resume_update, total_steps, checkpoint_best_distance = maybe_resume_checkpoint(
             checkpoint_path,
             worker.policy,
             worker.optimizer,
@@ -730,6 +776,11 @@ def resume_workers(
             resume_updates.add(resume_update)
             total_steps_set.add(total_steps)
             resumed_paths.append(str(checkpoint_path))
+        if checkpoint_best_distance is not None:
+            worker.best_episode_distance = checkpoint_best_distance
+            if resumed_best_distance is None or checkpoint_best_distance > resumed_best_distance:
+                resumed_best_distance = checkpoint_best_distance
+                resumed_best_worker = worker
 
     if len(resume_updates) > 1 or len(total_steps_set) > 1:
         raise RuntimeError(
@@ -745,7 +796,15 @@ def resume_workers(
         unique_paths = list(dict.fromkeys(resumed_paths))
         if len(unique_paths) == 1:
             resumed_paths = [f"{unique_paths[0]} x{len(resumed_paths)}"]
-    return resume_update, total_steps, resumed_paths
+    resumed_champion: ChampionSnapshot | None = None
+    if resumed_best_worker is not None and resumed_best_distance is not None:
+        resumed_champion = capture_champion_snapshot(
+            resumed_best_worker,
+            best_distance=resumed_best_distance,
+            update=resume_update,
+            total_steps=total_steps,
+        )
+    return resume_update, total_steps, resumed_paths, resumed_champion
 
 
 def save_worker_checkpoints(
@@ -778,12 +837,12 @@ def save_worker_checkpoints(
                 "total_steps": int(champion_snapshot.total_steps),
                 "model_index": int(champion_snapshot.model_index),
                 "population_size": int(champion_snapshot.population_size),
-                "best_return": float(champion_snapshot.best_return),
+                "best_distance": float(champion_snapshot.best_distance),
                 "interrupted": bool(interrupted),
             },
         )
     else:
-        selected_worker, selected_return = best_worker_with_return(workers)
+        selected_worker, selected_distance = best_worker_with_distance(workers)
         if selected_worker is None:
             selected_worker = workers[0]
         write_checkpoint_payload(
@@ -797,7 +856,7 @@ def save_worker_checkpoints(
                 "total_steps": int(total_steps),
                 "model_index": int(selected_worker.model_index),
                 "population_size": int(selected_worker.population_size),
-                "best_return": None if selected_return is None else float(selected_return),
+                "best_distance": None if selected_distance is None else float(selected_distance),
                 "interrupted": bool(interrupted),
             },
         )
@@ -831,16 +890,16 @@ def aggregate_worker_metrics(worker_metrics: list[tuple[int, dict[str, float]]])
 
 
 def describe_best_worker(workers: list[PolicyWorker]) -> tuple[str, str]:
-    best_worker, best_return = best_worker_with_return(workers)
-    if best_worker is None or best_return is None:
+    best_worker, best_distance = best_worker_with_distance(workers)
+    if best_worker is None or best_distance is None:
         return "-", "-"
     if best_worker.population_size <= 1:
-        return "1/1", f"{best_return:.3f}"
-    return f"{best_worker.model_index + 1}/{best_worker.population_size}", f"{best_return:.3f}"
+        return "1/1", f"{best_distance:.3f}"
+    return f"{best_worker.model_index + 1}/{best_worker.population_size}", f"{best_distance:.3f}"
 
 
 def best_worker_for_inheritance(workers: list[PolicyWorker]) -> PolicyWorker | None:
-    best_worker, _ = best_worker_with_return(workers)
+    best_worker, _ = best_worker_with_distance(workers)
     return best_worker
 
 
@@ -868,7 +927,7 @@ def inherit_best_worker(workers: list[PolicyWorker]) -> str | None:
         worker.optimizer.load_state_dict(copy.deepcopy(best_optimizer_state))
         if worker.grad_scaler is not None and best_scaler_state is not None:
             worker.grad_scaler.load_state_dict(copy.deepcopy(best_scaler_state))
-        worker.recent_episode_returns.clear()
+        worker.best_episode_distance = None
         worker.completed_episodes = 0
     return f"{best_worker.model_index + 1}/{best_worker.population_size}"
 
@@ -954,7 +1013,7 @@ def main() -> None:
         for env_index in range(env.batch_size)
     ]
 
-    resume_update, resumed_total_steps, resumed_paths = resume_workers(
+    resume_update, resumed_total_steps, resumed_paths, champion_snapshot = resume_workers(
         args=args,
         workers=workers,
         device=device,
@@ -972,6 +1031,8 @@ def main() -> None:
     )
     if resumed_paths:
         print(f"resumed checkpoints={'; '.join(resumed_paths)} update={resume_update} total_steps={resumed_total_steps}")
+    if champion_snapshot is not None:
+        print(f"resumed best_distance={champion_snapshot.best_distance:.3f}")
 
     config = PPOConfig(
         rollout_steps=resolved_rollout_steps,
@@ -989,9 +1050,10 @@ def main() -> None:
     transfer_stream = create_transfer_stream(device)
     obs = start_move_obs_to_device(obs_batch.obs, device, transfer_stream)
     episode_returns = torch.zeros(env.batch_size, dtype=torch.float32)
+    episode_best_distances = [0.0 for _ in range(env.batch_size)]
+    update_episode_best_distances(episode_best_distances, obs_batch.infos)
     waiting_reset = torch.zeros(env.batch_size, dtype=torch.bool)
     total_steps = resumed_total_steps
-    champion_snapshot: ChampionSnapshot | None = None
     total_steps_since_log = 0
     last_log = time.time()
     last_steps_per_second: float | None = None
@@ -1005,7 +1067,7 @@ def main() -> None:
         worker.model_index: RolloutStorage(
             rollout_steps=config.rollout_steps,
             num_envs=worker.env_count,
-            grid_shape=(env.grid_channels, env.grid_size, env.grid_size),
+            grid_shape=(env.grid_channels, env.grid_height, env.grid_width),
             state_dim=env.state_features,
             hidden_size=worker.policy.hidden_size,
             device=rollout_storage_device,
@@ -1151,6 +1213,7 @@ def main() -> None:
                     )
                 update_timings["replay_record_seconds"] += time.perf_counter() - stage_started_at
 
+                update_episode_best_distances(episode_best_distances, step_batch.infos)
                 newly_finished = (~waiting_before_step) & dones
                 if newly_finished.any():
                     waiting_reset |= newly_finished
@@ -1158,8 +1221,15 @@ def main() -> None:
                         if not done:
                             continue
                         worker = env_to_worker[env_index]
-                        episode_return = float(episode_returns[env_index].item())
-                        worker.note_episode_return(episode_return)
+                        episode_best_distance = float(episode_best_distances[env_index])
+                        worker.note_episode_distance(episode_best_distance)
+                        if champion_snapshot is None or episode_best_distance > champion_snapshot.best_distance:
+                            champion_snapshot = capture_champion_snapshot(
+                                worker,
+                                best_distance=episode_best_distance,
+                                update=last_completed_update,
+                                total_steps=total_steps,
+                            )
                         ended_episodes_since_log += 1
 
                 reset_mask = torch.zeros_like(waiting_reset)
@@ -1189,6 +1259,7 @@ def main() -> None:
                         for env_index, done in enumerate(reset_mask.tolist()):
                             if done:
                                 current_infos[env_index] = reset_batch.infos[env_index]
+                    reset_episode_best_distances(episode_best_distances, reset_batch.infos, reset_mask)
                     waiting_reset[reset_mask] = False
                     next_episode_start_cpu = waiting_reset.clone()
                     next_episode_start_cpu[reset_mask] = True
@@ -1332,7 +1403,7 @@ def main() -> None:
                     key: value / max(1, updates_since_log)
                     for key, value in timing_sums_since_log.items()
                 }
-                _, best_worker_return = describe_best_worker(workers)
+                _, best_worker_distance = describe_best_worker(workers)
                 print(
                     f"update={update} total_steps={total_steps} batch_envs={env.batch_size} "
                     f"policy_loss={metrics['policy_loss']:.4f} value_loss={metrics['value_loss']:.4f} "
@@ -1341,7 +1412,7 @@ def main() -> None:
                     f"ppo_ep={int(round(metrics.get('epochs_used', args.ppo_epochs)))} "
                     f"valid={metrics.get('valid_fraction', 1.0) * 100.0:.1f}% "
                     f"episodes={ended_episodes_since_log} "
-                    f"best_return={best_worker_return} "
+                    f"best_distance={best_worker_distance} "
                     f"timings=\"{format_timing_summary(average_timings)}\""
                 )
                 total_steps_since_log = 0

@@ -41,9 +41,9 @@
               <label for="trainUpdatesInput">训练更新数</label>
               <input id="trainUpdatesInput" type="number" min="1" step="1" value="2000">
               <label for="hiddenSizeInput">策略隐层</label>
-              <input id="hiddenSizeInput" type="number" min="64" step="32" value="192">
+              <input id="hiddenSizeInput" type="number" min="64" step="32" value="160">
               <label for="encoderDimInput">编码宽度</label>
-              <input id="encoderDimInput" type="number" min="32" step="16" value="96">
+              <input id="encoderDimInput" type="number" min="32" step="16" value="80">
               <label for="checkpointDirInput">权重目录</label>
               <input id="checkpointDirInput" type="text" value="checkpoints">
               <label for="replayEveryUpdatesInput">回放保存间隔</label>
@@ -54,7 +54,7 @@
               <input id="resumeLatestCheckbox" type="checkbox">
               从目录中的最新 checkpoint 继续
             </label>
-            <p class="notice-box">当前版本使用 32x32 局部路线观测，并保持较大的前方视野范围。只有在你明确要继续同一版模型时才勾选恢复；观测结构一旦变更，就不应该沿用旧 checkpoint。</p>
+            <p class="notice-box">当前版本使用低维环形距离观测：默认 120 个方向 bin，墙距上限 30，前向标记为 31，反向标记为 -1。观测结构已经完全更换，旧 checkpoint 不应继续沿用。</p>
             <div class="button-row">
               <button id="startTrainingButton">开始训练</button>
               <button id="stopTrainingButton" class="secondary">停止训练</button>

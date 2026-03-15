@@ -189,10 +189,17 @@ class LivePreviewWriter:
     @staticmethod
     def _serialize_obs(obs: dict[str, "torch.Tensor"], obs_index: int) -> dict[str, Any]:
         grid = obs["grid"][obs_index]
+        grid_height = int(grid.shape[-2])
+        grid_width = int(grid.shape[-1])
+        grid_values: list[Any] | None = None
+        if int(grid.numel()) <= 2048:
+            grid_values = grid.tolist()
         return {
-            "grid": None,
-            "grid_size": int(grid.shape[-1]),
+            "grid": grid_values,
+            "grid_size": max(grid_height, grid_width),
             "grid_channels": int(grid.shape[-3]),
+            "grid_height": grid_height,
+            "grid_width": grid_width,
             "state": obs["state"][obs_index].tolist(),
         }
 

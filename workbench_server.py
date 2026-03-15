@@ -105,6 +105,8 @@ def _probe_simulator(host: str, port: int, *, timeout: float = 1.0) -> dict[str,
             "batch_size": schema.get("batch_size"),
             "action_space": schema.get("action_space"),
             "grid_size": schema.get("grid_size"),
+            "grid_height": schema.get("grid_height"),
+            "grid_width": schema.get("grid_width"),
         }
     except Exception as exc:
         return {

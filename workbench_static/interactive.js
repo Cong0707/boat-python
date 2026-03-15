@@ -441,10 +441,20 @@ function renderInteractivePatch(activeView) {
     boat: patchBoat,
     track: activeView.track,
     gridSize: Number(activeView.obs && activeView.obs.grid_size) || null,
-    cellWorldSize: Number(activeView.info && activeView.info.observation_cell_world_size) || null,
+    gridHeight: Number(activeView.obs && activeView.obs.grid_height) || null,
+    gridWidth: Number(activeView.obs && activeView.obs.grid_width) || null,
+    observationLayout: activeView.info && activeView.info.observation_layout,
+    scanMaxDistance: Number(activeView.info && activeView.info.scan_max_distance_tiles) || 30,
+    forwardMarkerValue: Number(activeView.info && activeView.info.scan_forward_marker_value),
+    rearMarkerValue: Number(activeView.info && activeView.info.scan_rear_marker_value),
   });
+  const layout = activeView.info && typeof activeView.info.observation_layout === "string" && activeView.info.observation_layout.startsWith("scan_")
+    ? "低维距离环扫描"
+    : activeView.info && activeView.info.observation_layout === "32x32_radar360"
+      ? "32x32 360°雷达路况"
+      : "局部路线观测";
   dom.patchInfo.textContent =
-    `${activeView.label} | 32x32局部路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
+    `${activeView.label} | ${layout} | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
 }
 
 function extractBoatState(info) {

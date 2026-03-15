@@ -112,6 +112,7 @@ def _resolve_sample_batch_size(
     grid_shape: tuple[int, ...],
     state_dim: int,
     device: torch.device,
+    architecture: str = "",
 ) -> int:
     sample_batch_size = valid_samples
     if config.envs_per_batch > 0:
@@ -121,7 +122,19 @@ def _resolve_sample_batch_size(
     sample_float_count = int(math.prod(grid_shape)) + int(state_dim) + 5
     target_float_budget = 6_000_000
     safe_batch_size = max(128, target_float_budget // max(1, sample_float_count))
+    if architecture == "scan_ring_v1":
+        safe_batch_size = min(safe_batch_size, 256)
+    if architecture == "scan_ring_v2":
+        safe_batch_size = min(safe_batch_size, 512)
     return max(1, min(sample_batch_size, safe_batch_size))
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    message = str(exc).lower()
+    if "out of memory" in message:
+        return True
+    torch_oom = getattr(torch, "OutOfMemoryError", None)
+    return torch_oom is not None and isinstance(exc, torch_oom)
 
 
 def _move_minibatch_to_device(
@@ -220,83 +233,114 @@ def ppo_update(
         tuple(storage.grid.shape[-3:]),
         int(storage.state.shape[-1]),
         device,
+        getattr(policy, "architecture", ""),
     )
     effective_epochs = max(1, min(int(config.ppo_epochs), int(round(int(config.ppo_epochs) * metrics["valid_fraction"]))))
     metrics["epochs_used"] = float(effective_epochs)
+    dynamic_batch_size = int(sample_batch_size)
 
     for _ in range(effective_epochs):
         sample_order = torch.randperm(valid_samples, device=storage_device)
-        for sample_batch in sample_order.split(sample_batch_size):
+        sample_cursor = 0
+        while sample_cursor < valid_samples:
+            current_batch_size = min(dynamic_batch_size, valid_samples - sample_cursor)
+            sample_batch = sample_order[sample_cursor : sample_cursor + current_batch_size]
             batch_indices = valid_indices.index_select(0, sample_batch)
-            transfer_started_at = time.perf_counter()
-            batch_grid = _move_minibatch_to_device(flat_grid.index_select(0, batch_indices), device, non_blocking=copy_non_blocking)
-            batch_state = _move_minibatch_to_device(flat_state.index_select(0, batch_indices), device, non_blocking=copy_non_blocking)
-            batch_actions = _move_minibatch_to_device(flat_actions.index_select(0, batch_indices), device, non_blocking=copy_non_blocking)
-            batch_old_logprobs = _move_minibatch_to_device(
-                flat_old_logprobs.index_select(0, batch_indices),
-                device,
-                non_blocking=copy_non_blocking,
-            )
-            batch_old_values = _move_minibatch_to_device(
-                flat_old_values.index_select(0, batch_indices),
-                device,
-                non_blocking=copy_non_blocking,
-            )
-            batch_advantages = _move_minibatch_to_device(
-                flat_advantages.index_select(0, batch_indices),
-                device,
-                non_blocking=copy_non_blocking,
-            )
-            batch_returns = _move_minibatch_to_device(
-                flat_returns.index_select(0, batch_indices),
-                device,
-                non_blocking=copy_non_blocking,
-            )
-            transfer_seconds += time.perf_counter() - transfer_started_at
-            eval_started_at = time.perf_counter()
-            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                new_logprobs, new_values, entropy = policy.evaluate_actions(batch_grid, batch_state, batch_actions)
-            metrics["timing_eval_seconds"] += time.perf_counter() - eval_started_at
-            new_logprobs = new_logprobs.float()
-            new_values = new_values.float()
-            entropy = entropy.float()
-            valid_count = float(max(1, batch_actions.numel()))
-            ratio = (new_logprobs - batch_old_logprobs).exp()
-            surrogate_a = ratio * batch_advantages
-            surrogate_b = ratio.clamp(1.0 - config.clip_coef, 1.0 + config.clip_coef) * batch_advantages
-            policy_loss = -torch.min(surrogate_a, surrogate_b).sum() / valid_count
+            batch_grid = None
+            batch_state = None
+            batch_actions = None
+            batch_old_logprobs = None
+            batch_old_values = None
+            batch_advantages = None
+            batch_returns = None
+            new_logprobs = None
+            new_values = None
+            entropy = None
+            try:
+                transfer_started_at = time.perf_counter()
+                batch_grid = _move_minibatch_to_device(flat_grid.index_select(0, batch_indices), device, non_blocking=copy_non_blocking)
+                batch_state = _move_minibatch_to_device(flat_state.index_select(0, batch_indices), device, non_blocking=copy_non_blocking)
+                batch_actions = _move_minibatch_to_device(flat_actions.index_select(0, batch_indices), device, non_blocking=copy_non_blocking)
+                batch_old_logprobs = _move_minibatch_to_device(
+                    flat_old_logprobs.index_select(0, batch_indices),
+                    device,
+                    non_blocking=copy_non_blocking,
+                )
+                batch_old_values = _move_minibatch_to_device(
+                    flat_old_values.index_select(0, batch_indices),
+                    device,
+                    non_blocking=copy_non_blocking,
+                )
+                batch_advantages = _move_minibatch_to_device(
+                    flat_advantages.index_select(0, batch_indices),
+                    device,
+                    non_blocking=copy_non_blocking,
+                )
+                batch_returns = _move_minibatch_to_device(
+                    flat_returns.index_select(0, batch_indices),
+                    device,
+                    non_blocking=copy_non_blocking,
+                )
+                transfer_seconds += time.perf_counter() - transfer_started_at
+                eval_started_at = time.perf_counter()
+                with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                    new_logprobs, new_values, entropy = policy.evaluate_actions(batch_grid, batch_state, batch_actions)
+                metrics["timing_eval_seconds"] += time.perf_counter() - eval_started_at
+                new_logprobs = new_logprobs.float()
+                new_values = new_values.float()
+                entropy = entropy.float()
+                valid_count = float(max(1, batch_actions.numel()))
+                ratio = (new_logprobs - batch_old_logprobs).exp()
+                surrogate_a = ratio * batch_advantages
+                surrogate_b = ratio.clamp(1.0 - config.clip_coef, 1.0 + config.clip_coef) * batch_advantages
+                policy_loss = -torch.min(surrogate_a, surrogate_b).sum() / valid_count
 
-            value_delta = new_values - batch_old_values
-            clipped_values = batch_old_values + value_delta.clamp(-config.clip_coef, config.clip_coef)
-            value_loss_unclipped = (new_values - batch_returns).pow(2)
-            value_loss_clipped = (clipped_values - batch_returns).pow(2)
-            value_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).sum() / valid_count
+                value_delta = new_values - batch_old_values
+                clipped_values = batch_old_values + value_delta.clamp(-config.clip_coef, config.clip_coef)
+                value_loss_unclipped = (new_values - batch_returns).pow(2)
+                value_loss_clipped = (clipped_values - batch_returns).pow(2)
+                value_loss = 0.5 * torch.max(value_loss_unclipped, value_loss_clipped).sum() / valid_count
 
-            entropy_bonus = entropy.sum() / valid_count
-            loss = policy_loss + config.vf_coef * value_loss - config.ent_coef * entropy_bonus
+                entropy_bonus = entropy.sum() / valid_count
+                loss = policy_loss + config.vf_coef * value_loss - config.ent_coef * entropy_bonus
 
-            optimizer.zero_grad(set_to_none=True)
-            backward_started_at = time.perf_counter()
-            if amp_enabled and grad_scaler is not None:
-                grad_scaler.scale(loss).backward()
-                grad_scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
-            else:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
-            metrics["timing_backward_seconds"] += time.perf_counter() - backward_started_at
-            step_started_at = time.perf_counter()
-            if amp_enabled and grad_scaler is not None:
-                grad_scaler.step(optimizer)
-                grad_scaler.update()
-            else:
-                optimizer.step()
-            metrics["timing_step_seconds"] += time.perf_counter() - step_started_at
+                optimizer.zero_grad(set_to_none=True)
+                backward_started_at = time.perf_counter()
+                if amp_enabled and grad_scaler is not None:
+                    grad_scaler.scale(loss).backward()
+                    grad_scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(policy.parameters(), config.max_grad_norm)
+                metrics["timing_backward_seconds"] += time.perf_counter() - backward_started_at
+                step_started_at = time.perf_counter()
+                if amp_enabled and grad_scaler is not None:
+                    grad_scaler.step(optimizer)
+                    grad_scaler.update()
+                else:
+                    optimizer.step()
+                metrics["timing_step_seconds"] += time.perf_counter() - step_started_at
 
-            policy_loss_sum += policy_loss.detach()
-            value_loss_sum += value_loss.detach()
-            entropy_sum += entropy_bonus.detach()
-            update_count += 1
+                policy_loss_sum += policy_loss.detach()
+                value_loss_sum += value_loss.detach()
+                entropy_sum += entropy_bonus.detach()
+                update_count += 1
+                sample_cursor += current_batch_size
+            except RuntimeError as exc:
+                if not _is_cuda_oom(exc) or device.type != "cuda" or current_batch_size <= 1:
+                    raise
+                optimizer.zero_grad(set_to_none=True)
+                dynamic_batch_size = max(1, current_batch_size // 2)
+                print(
+                    f"ppo_minibatch_oom architecture={getattr(policy, 'architecture', '-')} "
+                    f"reduce_batch={current_batch_size}->{dynamic_batch_size}"
+                )
+                del batch_grid, batch_state, batch_actions, batch_old_logprobs, batch_old_values, batch_advantages, batch_returns
+                del new_logprobs, new_values, entropy
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
 
     metrics["timing_transfer_seconds"] = transfer_seconds
     metrics["updates"] = float(update_count)

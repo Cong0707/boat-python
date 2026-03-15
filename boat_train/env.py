@@ -53,7 +53,15 @@ class BoatSimEnv:
 
     @property
     def grid_size(self) -> int:
-        return int(self.schema["grid_size"])
+        return int(self.schema.get("grid_size") or max(self.grid_height, self.grid_width))
+
+    @property
+    def grid_height(self) -> int:
+        return int(self.schema.get("grid_height") or self.schema["grid_size"])
+
+    @property
+    def grid_width(self) -> int:
+        return int(self.schema.get("grid_width") or self.schema["grid_size"])
 
     @property
     def state_features(self) -> int:
@@ -67,7 +75,7 @@ class BoatSimEnv:
         if not torch.cuda.is_available():
             return False
         payload_bytes = (
-            self.batch_size * self.grid_channels * self.grid_size * self.grid_size * 4
+            self.batch_size * self.grid_channels * self.grid_height * self.grid_width * 4
             + self.batch_size * self.state_features * 4
             + self.batch_size * 4
             + self.batch_size
@@ -128,15 +136,15 @@ class BoatSimEnv:
         info_length = struct.unpack_from("<I", buffer, offset)[0]
         offset += 4
 
-        grid_count = self.batch_size * self.grid_channels * self.grid_size * self.grid_size
+        grid_count = self.batch_size * self.grid_channels * self.grid_height * self.grid_width
         state_count = self.batch_size * self.state_features
         reward_count = self.batch_size
 
         grid = self._float_tensor_from_payload(buffer, offset, grid_count).reshape(
             self.batch_size,
             self.grid_channels,
-            self.grid_size,
-            self.grid_size,
+            self.grid_height,
+            self.grid_width,
         )
         offset += grid_count * 4
         state = self._float_tensor_from_payload(buffer, offset, state_count).reshape(self.batch_size, self.state_features)
