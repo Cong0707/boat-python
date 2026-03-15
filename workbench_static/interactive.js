@@ -31,8 +31,11 @@ const state = {
   trackPreview: null,
   keyMask: 0,
   poller: null,
-  stepTimer: null,
-  stepping: false,
+  stateTimer: null,
+  stateInFlight: false,
+  controlInFlight: false,
+  controlQueued: false,
+  lastSentKeyMask: null,
   patchCtx: dom.interactivePatchCanvas.getContext("2d"),
 };
 
@@ -47,6 +50,16 @@ function bindEvents() {
   dom.startInteractiveButton.addEventListener("click", () => void startInteractive());
   dom.resetInteractiveButton.addEventListener("click", () => void resetInteractive());
   dom.stopInteractiveButton.addEventListener("click", () => void stopInteractive());
+  dom.interactiveFpsInput.addEventListener("change", () => {
+    if (state.interactiveActive) {
+      scheduleStatePoll(true);
+    }
+  });
+  dom.interactiveTicksInput.addEventListener("change", () => {
+    if (state.interactiveActive) {
+      void pushControlState(true);
+    }
+  });
   dom.trackSourceSelect.addEventListener("change", () => {
     void syncTrackPreview(false);
   });
@@ -55,6 +68,7 @@ function bindEvents() {
   window.addEventListener("keyup", onKeyUp);
   window.addEventListener("blur", () => {
     state.keyMask = 0;
+    void pushControlState(true);
   });
 }
 
@@ -67,7 +81,7 @@ async function bootstrap() {
     await syncTrackPreview(false);
     renderInteractiveSummary();
     if (state.interactiveActive) {
-      scheduleStep(true);
+      scheduleStatePoll(true);
     }
   } catch (error) {
     dom.interactiveMessage.textContent = `初始化失败：${Common.formatError(error)}`;
@@ -114,8 +128,8 @@ async function pollStatus() {
       await syncTrackPreview(false);
     }
     renderInteractiveSummary();
-    if (state.interactiveActive && !state.stepTimer && !state.stepping) {
-      scheduleStep(false);
+    if (state.interactiveActive && !state.stateTimer && !state.stateInFlight) {
+      scheduleStatePoll(false);
     }
   } catch (error) {
     console.error(error);
@@ -194,6 +208,7 @@ async function startInteractive() {
     const body = buildTrackSourceBody();
     body.net_profile_path = dom.netProfileSelect.value;
     body.env_index = 0;
+    body.ticks = Math.max(1, Math.round(Common.toNumber(dom.interactiveTicksInput.value, 1)));
     state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/start", body);
     state.interactiveFrame = state.interactiveStatus.frame || null;
     state.interactiveActive = Boolean(state.interactiveStatus.active);
@@ -202,9 +217,10 @@ async function startInteractive() {
     }
     applyStatus(await Common.apiGet("/api/status"));
     state.keyMask = 0;
+    state.lastSentKeyMask = null;
     dom.interactiveMessage.textContent = "交互会话已启动。";
     renderInteractiveSummary();
-    scheduleStep(true);
+    scheduleStatePoll(true);
   } catch (error) {
     dom.interactiveMessage.textContent = `启动交互失败：${Common.formatError(error)}`;
   }
@@ -215,6 +231,8 @@ async function resetInteractive() {
     return;
   }
   try {
+    state.keyMask = 0;
+    state.lastSentKeyMask = null;
     state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/reset", {});
     state.interactiveFrame = state.interactiveStatus.frame || null;
     if (state.interactiveStatus.track) {
@@ -229,10 +247,11 @@ async function resetInteractive() {
 }
 
 async function stopInteractive() {
-  window.clearTimeout(state.stepTimer);
-  state.stepTimer = null;
+  window.clearTimeout(state.stateTimer);
+  state.stateTimer = null;
   state.keyMask = 0;
-  state.stepping = false;
+  state.lastSentKeyMask = null;
+  state.controlQueued = false;
   try {
     state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/stop", {});
     applyStatus(await Common.apiGet("/api/status"));
@@ -267,37 +286,77 @@ async function syncTrackPreview(showMessage) {
   }
 }
 
-function scheduleStep(immediate) {
-  window.clearTimeout(state.stepTimer);
+function scheduleStatePoll(immediate) {
+  window.clearTimeout(state.stateTimer);
   if (!state.interactiveActive) {
     return;
   }
   const fps = Math.max(5, Math.round(Common.toNumber(dom.interactiveFpsInput.value, 30)));
   const delay = immediate ? 0 : Math.max(0, Math.round(1000 / fps));
-  state.stepTimer = window.setTimeout(() => void stepInteractive(), delay);
+  state.stateTimer = window.setTimeout(() => void pollInteractiveState(), delay);
 }
 
-async function stepInteractive() {
-  if (!state.interactiveActive || state.stepping) {
+async function pollInteractiveState() {
+  if (!state.interactiveActive || state.stateInFlight) {
     return;
   }
-  state.stepping = true;
+  state.stateInFlight = true;
   try {
-    const ticks = Math.max(1, Math.round(Common.toNumber(dom.interactiveTicksInput.value, 1)));
-    state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/step", {
-      action: state.keyMask,
-      ticks,
-    });
+    state.interactiveStatus = await Common.apiGet("/api/interactive/state");
+    state.interactiveActive = Boolean(state.interactiveStatus && state.interactiveStatus.active);
     state.interactiveFrame = state.interactiveStatus.frame || null;
+    if (state.interactiveStatus && state.interactiveStatus.track) {
+      state.trackPreview = state.interactiveStatus.track;
+    }
     renderInteractiveSummary();
   } catch (error) {
-    dom.interactiveMessage.textContent = `步进失败：${Common.formatError(error)}`;
+    dom.interactiveMessage.textContent = `读取实时状态失败：${Common.formatError(error)}`;
     state.interactiveActive = false;
   } finally {
-    state.stepping = false;
+    state.stateInFlight = false;
   }
   if (state.interactiveActive) {
-    scheduleStep(false);
+    scheduleStatePoll(false);
+  }
+}
+
+async function pushControlState(force) {
+  if (!state.interactiveActive) {
+    return;
+  }
+  const nextAction = state.keyMask & 0x0F;
+  if (!force && state.lastSentKeyMask === nextAction && !state.controlInFlight) {
+    return;
+  }
+  if (state.controlInFlight) {
+    state.controlQueued = true;
+    return;
+  }
+  state.controlInFlight = true;
+  try {
+    const ticks = Math.max(1, Math.round(Common.toNumber(dom.interactiveTicksInput.value, 1)));
+    state.interactiveStatus = await Common.apiJson("POST", "/api/interactive/control", {
+      action: nextAction,
+      ticks,
+    });
+    state.interactiveActive = Boolean(state.interactiveStatus && state.interactiveStatus.active);
+    state.interactiveFrame = state.interactiveStatus.frame || null;
+    if (state.interactiveStatus && state.interactiveStatus.track) {
+      state.trackPreview = state.interactiveStatus.track;
+    }
+    state.lastSentKeyMask = nextAction;
+    renderInteractiveSummary();
+  } catch (error) {
+    dom.interactiveMessage.textContent = `更新控制失败：${Common.formatError(error)}`;
+    state.interactiveActive = false;
+  } finally {
+    state.controlInFlight = false;
+  }
+  if (state.controlQueued) {
+    state.controlQueued = false;
+    if (state.interactiveActive && state.lastSentKeyMask !== (state.keyMask & 0x0F)) {
+      void pushControlState(true);
+    }
   }
 }
 
@@ -331,10 +390,13 @@ function renderInteractiveSummary() {
   const boat = activeView.boat || {};
   const lines = [
     `输入动作=${Common.actionMaskLabel(state.keyMask)}`,
+    `服务端动作=${Common.actionMaskLabel(activeView.actionMask)}`,
     `奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`,
     `结束=${Boolean(activeView.done)}`,
     `结束原因=${info.terminal_reason || "运行中"}`,
     `步进 Tick=${info.ticks ?? "-"}`,
+    `每次推进 Tick=${state.interactiveStatus && state.interactiveStatus.ticks_per_update ? state.interactiveStatus.ticks_per_update : 1}`,
+    `实时步进间隔=${Common.formatMaybeNumber(state.interactiveStatus && state.interactiveStatus.loop_interval_ms, 1)} ms`,
     `进度=${Common.formatMaybeNumber(info.progress, 3)}`,
     `队列=${info.queue_size ?? "-"}`,
     `位置=(${Common.formatMaybeNumber(boat.x, 2)}, ${Common.formatMaybeNumber(boat.z, 2)})`,
@@ -366,7 +428,7 @@ function buildActiveView() {
 }
 
 function renderInteractivePatch(activeView) {
-  if (!activeView || !activeView.obs || !activeView.obs.grid) {
+  if (!activeView || !activeView.obs || (!activeView.obs.grid && !activeView.obs.grid_size)) {
     Common.clearPatchCanvas(state.patchCtx, dom.interactivePatchCanvas, "交互预览未启动");
     dom.patchInfo.textContent = "策略当前的局部采样窗口";
     return;
@@ -378,10 +440,11 @@ function renderInteractivePatch(activeView) {
     yawDeg: patchBoat ? patchBoat.yaw_deg : null,
     boat: patchBoat,
     track: activeView.track,
+    gridSize: Number(activeView.obs && activeView.obs.grid_size) || null,
     cellWorldSize: Number(activeView.info && activeView.info.observation_cell_world_size) || null,
   });
   dom.patchInfo.textContent =
-    `${activeView.label} | 8x8区块路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
+    `${activeView.label} | 32x32局部路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
 }
 
 function extractBoatState(info) {
@@ -412,6 +475,7 @@ function onKeyDown(event) {
   if (event.code in ACTION_BITS) {
     state.keyMask |= ACTION_BITS[event.code];
     event.preventDefault();
+    void pushControlState(false);
   }
   if (event.code === "KeyR") {
     event.preventDefault();
@@ -426,6 +490,7 @@ function onKeyUp(event) {
   if (event.code in ACTION_BITS) {
     state.keyMask &= ~ACTION_BITS[event.code];
     event.preventDefault();
+    void pushControlState(false);
   }
 }
 

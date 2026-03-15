@@ -65,6 +65,33 @@ class BoatSimClient:
     def get_track_meta(self) -> dict[str, Any]:
         return self._request({"cmd": "GET_TRACK_META"})
 
+    def get_preview_state(self) -> dict[str, Any]:
+        return self._request({"cmd": "GET_PREVIEW_STATE"})
+
+    def set_preview_target(self, url: str, interval_ms: int = 33) -> dict[str, Any]:
+        return self._request({"cmd": "SET_PREVIEW_TARGET", "url": url, "interval_ms": int(interval_ms)})
+
+    def clear_preview_target(self) -> dict[str, Any]:
+        return self._request({"cmd": "CLEAR_PREVIEW_TARGET"})
+
+    def get_preview_status(self) -> dict[str, Any]:
+        return self._request({"cmd": "GET_PREVIEW_STATUS"})
+
+    def set_actions(self, actions: list[int]) -> dict[str, Any]:
+        return self._request({"cmd": "SET_ACTIONS", "actions": actions})
+
+    def set_single_action(self, env_index: int, action: int) -> dict[str, Any]:
+        return self._request({"cmd": "SET_SINGLE_ACTION", "env_index": env_index, "action": action})
+
+    def start_realtime(self, interval_ms: int = 50) -> dict[str, Any]:
+        return self._request({"cmd": "START_REALTIME", "interval_ms": int(interval_ms)})
+
+    def stop_realtime(self) -> dict[str, Any]:
+        return self._request({"cmd": "STOP_REALTIME"})
+
+    def get_realtime_status(self) -> dict[str, Any]:
+        return self._request({"cmd": "GET_REALTIME_STATUS"})
+
     def _request(self, payload: dict[str, Any]) -> dict[str, Any]:
         response = self._request_frame(payload)
         if isinstance(response, (bytes, bytearray)):

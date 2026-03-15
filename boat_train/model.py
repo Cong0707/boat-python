@@ -18,10 +18,10 @@ LEGACY_MODEL_CONFIG = {
 }
 
 DEFAULT_MODEL_CONFIG = {
-    "hidden_size": 160,
-    "encoder_dim": 80,
-    "architecture": "hybrid_v2",
-    "transformer_layers": 1,
+    "hidden_size": 192,
+    "encoder_dim": 96,
+    "architecture": "hybrid_v3",
+    "transformer_layers": 2,
     "transformer_heads": 4,
 }
 
@@ -66,7 +66,7 @@ def resolve_model_config(
         if raw_config.get("transformer_heads") is not None:
             transformer_heads = int(raw_config["transformer_heads"])
 
-    architecture = architecture if architecture in {"conv_v1", "hybrid_v2"} else default_architecture
+    architecture = architecture if architecture in {"conv_v1", "hybrid_v2", "hybrid_v3"} else default_architecture
     hidden_size = max(64, int(hidden_size))
     encoder_dim = max(32, int(encoder_dim))
     if architecture == "conv_v1":
@@ -196,6 +196,56 @@ class HybridGridEncoder(nn.Module):
         return self.output(pooled)
 
 
+class HiresHybridGridEncoder(nn.Module):
+    def __init__(
+        self,
+        grid_channels: int,
+        encoder_dim: int,
+        *,
+        transformer_layers: int,
+        transformer_heads: int,
+    ) -> None:
+        super().__init__()
+        stem_dim = max(32, encoder_dim // 2)
+        mid_dim = max(48, (stem_dim + encoder_dim) // 2)
+        self.stem = nn.Sequential(
+            nn.Conv2d(grid_channels, stem_dim, kernel_size=5, stride=2, padding=2, bias=False),
+            nn.GroupNorm(_group_norm_groups(stem_dim), stem_dim),
+            nn.GELU(),
+            DepthwiseResidualBlock(stem_dim),
+            nn.Conv2d(stem_dim, mid_dim, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_group_norm_groups(mid_dim), mid_dim),
+            nn.GELU(),
+            DepthwiseResidualBlock(mid_dim),
+            nn.Conv2d(mid_dim, encoder_dim, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(_group_norm_groups(encoder_dim), encoder_dim),
+            nn.GELU(),
+            DepthwiseResidualBlock(encoder_dim),
+            DepthwiseResidualBlock(encoder_dim),
+        )
+        self.token_pool = nn.AdaptiveAvgPool2d((4, 4))
+        self.position_embedding = nn.Parameter(torch.zeros(1, 16, encoder_dim))
+        self.token_mixer = nn.ModuleList(
+            [TokenMixingBlock(encoder_dim, transformer_heads) for _ in range(max(1, transformer_layers))]
+        )
+        self.output = nn.Sequential(
+            nn.LayerNorm(encoder_dim * 2),
+            nn.Linear(encoder_dim * 2, encoder_dim),
+            nn.GELU(),
+        )
+        nn.init.normal_(self.position_embedding, mean=0.0, std=0.02)
+
+    def forward(self, grid: torch.Tensor) -> torch.Tensor:
+        x = self.stem(grid)
+        x = self.token_pool(x)
+        tokens = x.flatten(2).transpose(1, 2)
+        tokens = tokens + self.position_embedding
+        for block in self.token_mixer:
+            tokens = block(tokens)
+        pooled = torch.cat((tokens.mean(dim=1), tokens.amax(dim=1)), dim=-1)
+        return self.output(pooled)
+
+
 class BoatPolicy(nn.Module):
     def __init__(
         self,
@@ -258,8 +308,34 @@ class BoatPolicy(nn.Module):
                 nn.Linear(self.hidden_size, self.hidden_size),
                 nn.SiLU(),
             )
-        else:
+        elif self.architecture == "hybrid_v2":
             self.grid_encoder = HybridGridEncoder(
+                grid_channels,
+                self.encoder_dim,
+                transformer_layers=self.transformer_layers,
+                transformer_heads=self.transformer_heads,
+            )
+            self.state_encoder = nn.Sequential(
+                nn.LayerNorm(state_dim),
+                nn.Linear(state_dim, self.encoder_dim),
+                nn.GELU(),
+                nn.Linear(self.encoder_dim, self.encoder_dim),
+                nn.GELU(),
+            )
+            self.fusion = nn.Sequential(
+                nn.LayerNorm(self.encoder_dim * 2),
+                nn.Linear(self.encoder_dim * 2, self.fusion_dim),
+                nn.GELU(),
+                nn.Linear(self.fusion_dim, self.fusion_dim),
+                nn.GELU(),
+            )
+            self.policy_head = nn.Sequential(
+                nn.LayerNorm(self.fusion_dim),
+                nn.Linear(self.fusion_dim, self.hidden_size),
+                nn.GELU(),
+            )
+        else:
+            self.grid_encoder = HiresHybridGridEncoder(
                 grid_channels,
                 self.encoder_dim,
                 transformer_layers=self.transformer_layers,

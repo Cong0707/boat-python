@@ -40,23 +40,21 @@
             <div class="field-grid">
               <label for="trainUpdatesInput">训练更新数</label>
               <input id="trainUpdatesInput" type="number" min="1" step="1" value="2000">
-              <label for="modelCountInput">并行模型数</label>
-              <input id="modelCountInput" type="number" min="1" step="1" value="1">
               <label for="hiddenSizeInput">策略隐层</label>
-              <input id="hiddenSizeInput" type="number" min="64" step="32" value="160">
+              <input id="hiddenSizeInput" type="number" min="64" step="32" value="192">
               <label for="encoderDimInput">编码宽度</label>
-              <input id="encoderDimInput" type="number" min="32" step="16" value="80">
+              <input id="encoderDimInput" type="number" min="32" step="16" value="96">
               <label for="checkpointDirInput">权重目录</label>
               <input id="checkpointDirInput" type="text" value="checkpoints">
               <label for="replayEveryUpdatesInput">回放保存间隔</label>
               <input id="replayEveryUpdatesInput" type="number" min="0" step="1" value="50">
             </div>
-            <p class="notice-box">并行模型会按模拟器 `batch_size` 切分环境。想同时跑满 10 个模型，需要 Java 端用更大的 `--batch-size` 启动。</p>
+            <p class="notice-box">当前版本固定为单策略训练；并行能力直接来自 Java 模拟器的 `batch_size` 环境数，不再额外维护多套 Python 模型。</p>
             <label>
               <input id="resumeLatestCheckbox" type="checkbox">
               从目录中的最新 checkpoint 继续
             </label>
-            <p class="notice-box">如果当前目录里只有单模型 checkpoint，而你现在开启多模型并行，训练器会用这个最新 checkpoint 初始化整组模型。</p>
+            <p class="notice-box">当前版本使用 32x32 局部路线观测，并保持较大的前方视野范围。只有在你明确要继续同一版模型时才勾选恢复；观测结构一旦变更，就不应该沿用旧 checkpoint。</p>
             <div class="button-row">
               <button id="startTrainingButton">开始训练</button>
               <button id="stopTrainingButton" class="secondary">停止训练</button>
@@ -73,7 +71,7 @@
                 <div id="mapInfo" class="canvas-stats">暂无赛道预览</div>
               </div>
               <canvas id="trainingMapCanvas" class="preview-canvas map-canvas" width="960" height="540"></canvas>
-              <pre id="cohortSummary" class="mini-output">前端版本：-</pre>
+              <pre id="cohortSummary" class="mini-output">批环境摘要：-</pre>
             </section>
 
             <section class="panel preview-panel">

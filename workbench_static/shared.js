@@ -289,7 +289,9 @@
       return;
     }
 
-    const cells = Array.isArray(grid) && grid.length && Array.isArray(grid[0]) ? grid[0].length : 17;
+    const cells = Number.isFinite(options.gridSize) && Number(options.gridSize) > 0
+      ? Number(options.gridSize)
+      : (Array.isArray(grid) && grid.length && Array.isArray(grid[0]) ? grid[0].length : 17);
     const tileSize = Math.max(0.1, Number(track.tile_size || 1));
     const cellWorldSize = Math.max(tileSize, Number(options.cellWorldSize || tileSize));
     const patchWorldSize = cells * cellWorldSize;

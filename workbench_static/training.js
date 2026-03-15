@@ -32,7 +32,6 @@ const dom = {
   refreshTracksButton: document.getElementById("refreshTracksButton"),
   netProfileSelect: document.getElementById("netProfileSelect"),
   trainUpdatesInput: document.getElementById("trainUpdatesInput"),
-  modelCountInput: document.getElementById("modelCountInput"),
   hiddenSizeInput: document.getElementById("hiddenSizeInput"),
   encoderDimInput: document.getElementById("encoderDimInput"),
   checkpointDirInput: document.getElementById("checkpointDirInput"),
@@ -58,17 +57,20 @@ const state = {
   netProfiles: [],
   trainStatus: null,
   livePreview: null,
+  simulatorPreview: null,
   replay: null,
   mapCache: null,
   pollers: {
     status: null,
     preview: null,
+    simulatorPreview: null,
     replay: null,
     logs: null,
   },
   inFlight: {
     status: false,
     preview: false,
+    simulatorPreview: false,
     replay: false,
     logs: false,
   },
@@ -108,7 +110,7 @@ async function bootstrap() {
     applyStatus(status);
     populateTrackSources();
     populateNetProfiles();
-    await Promise.all([pollLivePreview(true), pollReplay(), refreshLogs(false)]);
+    await Promise.all([pollLivePreview(true), pollSimulatorPreview(), pollReplay(), refreshLogs(false)]);
   } catch (error) {
     dom.trainingMessage.textContent = `初始化失败：${Common.formatError(error)}`;
   }
@@ -120,6 +122,7 @@ function startPollers() {
   stopPollers();
   state.pollers.status = window.setInterval(() => void pollStatus(), 1000);
   state.pollers.preview = window.setInterval(() => void pollLivePreview(), 33);
+  state.pollers.simulatorPreview = window.setInterval(() => void pollSimulatorPreview(), 33);
   state.pollers.replay = window.setInterval(() => void pollReplay(), 1500);
   state.pollers.logs = window.setInterval(() => void refreshLogs(false), 2000);
 }
@@ -192,6 +195,22 @@ async function pollLivePreview(includeTrack = false) {
   }
 }
 
+async function pollSimulatorPreview() {
+  if (state.inFlight.simulatorPreview) {
+    return;
+  }
+  state.inFlight.simulatorPreview = true;
+  try {
+    const payload = await Common.apiGet("/api/simulator-preview");
+    state.simulatorPreview = payload.preview || null;
+    renderAll();
+  } catch (error) {
+    console.error(error);
+  } finally {
+    state.inFlight.simulatorPreview = false;
+  }
+}
+
 async function pollReplay() {
   if (state.inFlight.replay) {
     return;
@@ -254,11 +273,9 @@ function syncTrainFormFromStatus() {
     track_path: lastArgs.track_path || "",
     net_profile_path: lastArgs.net_profile_path || "",
     updates: lastOptions.updates,
-    model_count: lastOptions.model_count,
     hidden_size: lastOptions.hidden_size,
     encoder_dim: lastOptions.encoder_dim,
     replay_every_updates: lastOptions.replay_every_updates,
-    resume_latest: lastOptions.resume_latest,
   });
   if (signature === state.trainFormSignature) {
     return;
@@ -279,17 +296,11 @@ function syncTrainFormFromStatus() {
   if (lastOptions.replay_every_updates !== undefined) {
     dom.replayEveryUpdatesInput.value = Math.max(0, Number(lastOptions.replay_every_updates) || 0);
   }
-  if (lastOptions.resume_latest !== undefined) {
-    dom.resumeLatestCheckbox.checked = Boolean(lastOptions.resume_latest);
-  }
-  if (lastOptions.model_count !== undefined) {
-    dom.modelCountInput.value = Math.max(1, Number(lastOptions.model_count) || 1);
-  }
   if (lastOptions.hidden_size !== undefined) {
-    dom.hiddenSizeInput.value = Math.max(64, Number(lastOptions.hidden_size) || 160);
+    dom.hiddenSizeInput.value = Math.max(64, Number(lastOptions.hidden_size) || 192);
   }
   if (lastOptions.encoder_dim !== undefined) {
-    dom.encoderDimInput.value = Math.max(32, Number(lastOptions.encoder_dim) || 80);
+    dom.encoderDimInput.value = Math.max(32, Number(lastOptions.encoder_dim) || 96);
   }
 }
 
@@ -342,19 +353,13 @@ function populateNetProfiles() {
 
 async function startTraining() {
   try {
-    const modelCount = Math.max(1, Math.round(Common.toNumber(dom.modelCountInput.value, 1)));
     const hiddenSize = Math.max(64, Math.round(Common.toNumber(dom.hiddenSizeInput.value, 160)));
     const encoderDim = Math.max(32, Math.round(Common.toNumber(dom.encoderDimInput.value, 80)));
-    const simulatorBatchSize = Number(state.status && state.status.simulator ? state.status.simulator.batch_size : 0);
-    if (simulatorBatchSize && modelCount > simulatorBatchSize) {
-      throw new Error(`并行模型数 ${modelCount} 不能超过模拟器 batch_size ${simulatorBatchSize}`);
-    }
     const body = buildTrackSourceBody();
     body.net_profile_path = dom.netProfileSelect.value;
     body.checkpoint_dir = dom.checkpointDirInput.value.trim();
     body.options = {
       updates: Math.max(1, Math.round(Common.toNumber(dom.trainUpdatesInput.value, 2000))),
-      model_count: modelCount,
       hidden_size: hiddenSize,
       encoder_dim: encoderDim,
       replay_every_updates: Math.max(0, Math.round(Common.toNumber(dom.replayEveryUpdatesInput.value, 50))),
@@ -400,8 +405,9 @@ function buildTrackSourceBody() {
 
 function renderAll() {
   const activeView = buildActiveView();
+  const mapView = buildMapView(activeView);
   renderPatch(activeView);
-  renderMap(activeView);
+  renderMap(mapView);
   renderCohortSummary(activeView);
   renderTrainingSummary(activeView);
   renderReplaySummary();
@@ -421,6 +427,9 @@ function buildActiveView() {
       actionMask: state.livePreview.action_mask ?? state.livePreview.action,
       actionIndex: state.livePreview.action_index,
       population: Array.isArray(state.livePreview.population) ? state.livePreview.population : [],
+      mapPopulation: Array.isArray(state.livePreview.map_population)
+        ? state.livePreview.map_population
+        : (Array.isArray(state.livePreview.population) ? state.livePreview.population : []),
       training: state.livePreview.training || {},
       timestamp: Number(state.livePreview.timestamp || 0),
     };
@@ -445,8 +454,24 @@ function buildActiveView() {
   return null;
 }
 
+function buildMapView(activeView) {
+  if (state.simulatorPreview && state.simulatorPreview.track) {
+    return {
+      mode: "simulator",
+      label: "模拟器实时地图",
+      track: state.simulatorPreview.track,
+      population: Array.isArray(state.simulatorPreview.population) ? state.simulatorPreview.population : [],
+      timestamp: Number(state.simulatorPreview.timestamp || 0),
+      realtimeRunning: Boolean(state.simulatorPreview.realtime_running),
+      realtimeIntervalMs: Number(state.simulatorPreview.realtime_interval_ms || 0),
+      batchSize: Number(state.simulatorPreview.batch_size || 0),
+    };
+  }
+  return activeView;
+}
+
 function renderPatch(activeView) {
-  if (!activeView || !activeView.obs || !activeView.obs.grid) {
+  if (!activeView || !activeView.obs || (!activeView.obs.grid && !activeView.obs.grid_size)) {
     Common.clearPatchCanvas(state.patchCtx, dom.trainingPatchCanvas, "暂无训练预览");
     dom.patchInfo.textContent = "策略当前的局部采样窗口";
     return;
@@ -460,10 +485,11 @@ function renderPatch(activeView) {
     yawDeg: patchBoat ? patchBoat.yaw_deg : null,
     boat: patchBoat,
     track: activeView.track,
+    gridSize: Number(activeView.obs && activeView.obs.grid_size) || null,
     cellWorldSize: Number(activeView.info && activeView.info.observation_cell_world_size) || null,
   });
   dom.patchInfo.textContent =
-    `${activeView.label} | 8x8区块路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
+    `${activeView.label} | 32x32局部路线观测 | 动作=${Common.actionMaskLabel(activeView.actionMask)} | 奖励=${Common.formatMaybeNumber(activeView.reward, 3)}`;
 }
 
 function renderMap(activeView) {
@@ -475,21 +501,31 @@ function renderMap(activeView) {
   const boat = activeView.mode === "live"
     ? projectBoatState(activeView.boat, activeView.timestamp)
     : activeView.boat || null;
-  const population = activeView.mode === "live"
-    ? projectPopulationBoats(activeView.population, activeView.timestamp)
+  const mapPopulationSource = activeView.mode === "live"
+    ? (Array.isArray(activeView.mapPopulation) ? activeView.mapPopulation : [])
+    : activeView.mode === "simulator"
+      ? (Array.isArray(activeView.population) ? activeView.population : [])
     : [];
-  const declaredPopulationSize = Math.max(
-    population.length,
-    Number(activeView.training && activeView.training.population_size ? activeView.training.population_size : 0)
-  );
+  const population = activeView.mode === "live" || activeView.mode === "simulator"
+    ? projectPopulationBoats(mapPopulationSource, activeView.timestamp)
+    : [];
   drawTrackMap(activeView.track, boat, activeView.mode, population);
-  const displayBoat = boat || {};
   const waitingCount = population.filter((item) => item.done).length;
-  const populationLabel = declaredPopulationSize
-    ? ` | 可见模型=${population.length}/${declaredPopulationSize}${waitingCount ? ` | 等待重开=${waitingCount}` : ""}`
-    : "";
+  if (population.length) {
+    const activeCount = population.length - waitingCount;
+    const batchLabel = activeView.mode === "simulator" && activeView.batchSize
+      ? ` | 批量=${activeView.batchSize}`
+      : "";
+    const realtimeLabel = activeView.mode === "simulator" && activeView.realtimeIntervalMs
+      ? ` | Java=${activeView.realtimeRunning ? "实时运行" : "静止"} ${Common.formatMaybeNumber(activeView.realtimeIntervalMs, 0)}ms`
+      : "";
+    dom.mapInfo.textContent =
+      `${activeView.label} | 可见环境=${population.length} | 运行中=${activeCount}${waitingCount ? ` | 等待重开=${waitingCount}` : ""}${batchLabel}${realtimeLabel} | 前端=${UI_BUILD}`;
+    return;
+  }
+  const displayBoat = boat || {};
   dom.mapInfo.textContent =
-    `${activeView.label} | 位置=(${Common.formatMaybeNumber(displayBoat.x, 2)}, ${Common.formatMaybeNumber(displayBoat.z, 2)}) | 朝向=${Common.formatMaybeNumber(displayBoat.yaw_deg, 2)}${populationLabel} | 前端=${UI_BUILD}`;
+    `${activeView.label} | 位置=(${Common.formatMaybeNumber(displayBoat.x, 2)}, ${Common.formatMaybeNumber(displayBoat.z, 2)}) | 朝向=${Common.formatMaybeNumber(displayBoat.yaw_deg, 2)} | 前端=${UI_BUILD}`;
 }
 
 function renderCohortSummary(activeView) {
@@ -497,37 +533,26 @@ function renderCohortSummary(activeView) {
     return;
   }
   const lines = [`前端版本=${UI_BUILD}`];
-  if (!activeView || activeView.mode !== "live") {
-    lines.push("同组快照=暂无实时训练");
+  const simulatorPreview = state.simulatorPreview || null;
+  if (simulatorPreview && Array.isArray(simulatorPreview.population)) {
+    const population = simulatorPreview.population;
+    const waitingCount = population.filter((item) => item && item.done).length;
+    lines.push(`批环境快照=${population.length}/${simulatorPreview.batch_size || population.length || "-"}`);
+    lines.push(`等待重开=${waitingCount}`);
+    lines.push(`Java实时=${simulatorPreview.realtime_running ? "运行中" : "静止"}`);
+    if (simulatorPreview.realtime_interval_ms !== undefined) {
+      lines.push(`推送间隔=${Common.formatMaybeNumber(simulatorPreview.realtime_interval_ms, 0)}ms`);
+    }
     dom.cohortSummary.textContent = lines.join("\n");
     return;
   }
-  const training = activeView.training || {};
-  const population = Array.isArray(activeView.population) ? activeView.population : [];
-  const declaredPopulationSize = Math.max(
-    population.length,
-    Number(training.population_size || 0)
-  );
-  const currentModel = Number(training.model_index || 0) + 1;
-  const waitingCount = population.filter((item) => item && item.done).length;
-  lines.push(`同组快照=${population.length}/${declaredPopulationSize || "-"}`);
-  lines.push(`同组等待重开=${waitingCount}`);
-  lines.push(`预览模型=${currentModel}/${declaredPopulationSize || Math.max(1, currentModel)}`);
-  lines.push(`预览时间=${formatPreviewTimestamp(activeView.timestamp)}`);
-  if (declaredPopulationSize > 1 && population.length === 0) {
-    lines.push("警告=当前页面没有拿到同组快照，请按 Ctrl+F5 强制刷新");
-  } else if (population.length) {
-    lines.push(
-      "同组状态=" + population
-        .map((item) => {
-          const modelNumber = Number(item && item.model_index !== undefined ? item.model_index : -1) + 1;
-          return `M${modelNumber}:${item && item.done ? "等待" : "运行"}`;
-        })
-        .join(" ")
-    );
-  } else {
-    lines.push("同组状态=暂无");
+  if (!activeView || activeView.mode !== "live") {
+    lines.push("批环境快照=暂无实时训练");
+    dom.cohortSummary.textContent = lines.join("\n");
+    return;
   }
+  lines.push("批环境快照=等待模拟器地图流");
+  lines.push(`预览时间=${formatPreviewTimestamp(activeView.timestamp)}`);
   dom.cohortSummary.textContent = lines.join("\n");
 }
 
@@ -587,29 +612,6 @@ function renderTrainingSummary(activeView) {
   lines.push(`朝向=${Common.formatMaybeNumber(boat.yaw_deg, 2)}`);
   if (activeView.mode === "live") {
     const training = activeView.training || {};
-    const declaredPopulationSize = Math.max(
-      population.length,
-      Number(training.population_size || 0)
-    );
-    if (training.population_size !== undefined) {
-      const currentModel = Number(training.model_index || 0) + 1;
-      lines.push(`模型=${currentModel}/${training.population_size}`);
-    }
-    if (population.length) {
-      const waitingCount = population.filter((item) => item && item.done).length;
-      lines.push(`同组可见模型=${population.length}`);
-      lines.push(`同组等待重开=${waitingCount}`);
-      const groupSummary = population
-        .map((item) => {
-          const modelNumber = Number(item.model_index || 0) + 1;
-          return `M${modelNumber}:${item.done ? "等待" : "运行"}`;
-        })
-        .join(" ");
-      lines.push(`同组状态=${groupSummary}`);
-    } else if (declaredPopulationSize > 1) {
-      lines.push(`同组可见模型=0/${declaredPopulationSize}`);
-      lines.push("同组状态=当前页面没有拿到同组快照，请按 Ctrl+F5 强制刷新");
-    }
     lines.push(`更新=${training.update ?? "-"}`);
     lines.push(`全局步数=${training.global_step ?? "-"}`);
     lines.push(`回合收益=${Common.formatMaybeNumber(training.episode_return, 3)}`);
@@ -683,59 +685,6 @@ function projectPopulationBoats(population, timestampSeconds) {
     .filter(Boolean);
 }
 
-function layoutPopulationMarkers(cache, population) {
-  if (!Array.isArray(population) || !population.length) {
-    return [];
-  }
-  const threshold = Math.max(6, cache.scale * 0.45);
-  const clusters = [];
-  for (const boat of population) {
-    const screenX = cache.offsetX + boat.x * cache.scale;
-    const screenY = cache.offsetY + boat.z * cache.scale;
-    let assigned = false;
-    for (const cluster of clusters) {
-      const dx = screenX - cluster.centerX;
-      const dy = screenY - cluster.centerY;
-      if (Math.hypot(dx, dy) <= threshold) {
-        cluster.items.push({ ...boat, draw_x: screenX, draw_y: screenY });
-        const count = cluster.items.length;
-        cluster.centerX = ((cluster.centerX * (count - 1)) + screenX) / count;
-        cluster.centerY = ((cluster.centerY * (count - 1)) + screenY) / count;
-        assigned = true;
-        break;
-      }
-    }
-    if (!assigned) {
-      clusters.push({
-        centerX: screenX,
-        centerY: screenY,
-        items: [{ ...boat, draw_x: screenX, draw_y: screenY }],
-      });
-    }
-  }
-
-  const laidOut = [];
-  for (const cluster of clusters) {
-    if (cluster.items.length === 1) {
-      laidOut.push(cluster.items[0]);
-      continue;
-    }
-    const spreadRadius = Math.max(10, 6 + cluster.items.length * 2.5);
-    cluster.items.forEach((boat, index) => {
-      const angle = (-Math.PI / 2) + (Math.PI * 2 * index) / cluster.items.length;
-      laidOut.push({
-        ...boat,
-        stack_center_x: cluster.centerX,
-        stack_center_y: cluster.centerY,
-        stack_size: cluster.items.length,
-        draw_x: cluster.centerX + Math.cos(angle) * spreadRadius,
-        draw_y: cluster.centerY + Math.sin(angle) * spreadRadius,
-      });
-    });
-  }
-  return laidOut;
-}
-
 function drawTrackMap(track, boat, mode, population = []) {
   const ctx = state.mapCtx;
   const canvas = dom.trainingMapCanvas;
@@ -743,10 +692,12 @@ function drawTrackMap(track, boat, mode, population = []) {
   ctx.clearRect(0, 0, canvas.width, canvas.height);
   ctx.drawImage(cache.canvas, 0, 0);
   if (Array.isArray(population) && population.length) {
-    const laidOutPopulation = layoutPopulationMarkers(cache, population);
-    for (const item of laidOutPopulation) {
+    for (const item of population) {
       const baseColor = POPULATION_COLORS[((item.model_index % POPULATION_COLORS.length) + POPULATION_COLORS.length) % POPULATION_COLORS.length];
-      drawBoatMarker(ctx, cache, item, item.done ? `${baseColor}66` : baseColor, `M${Number(item.model_index) + 1}`, item.done);
+      const markerIndex = Number.isFinite(Number(item.env_index)) && Number(item.env_index) >= 0
+        ? Number(item.env_index) + 1
+        : Number(item.model_index) + 1;
+      drawBoatMarker(ctx, cache, item, item.done ? `${baseColor}66` : baseColor, `E${markerIndex}`, item.done);
     }
     return;
   }
@@ -762,18 +713,6 @@ function drawBoatMarker(ctx, cache, boat, color, label, waitingReset) {
   const yawRad = (Number(boat.yaw_deg || 0) * Math.PI) / 180.0;
   const headingX = -Math.sin(yawRad);
   const headingY = Math.cos(yawRad);
-  if (Number.isFinite(boat.stack_center_x) && Number.isFinite(boat.stack_center_y)) {
-    ctx.beginPath();
-    ctx.moveTo(boat.stack_center_x, boat.stack_center_y);
-    ctx.lineTo(centerX, centerY);
-    ctx.strokeStyle = "#1f243055";
-    ctx.lineWidth = 1;
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.fillStyle = "#1f2430aa";
-    ctx.arc(boat.stack_center_x, boat.stack_center_y, 2.2, 0, Math.PI * 2);
-    ctx.fill();
-  }
   ctx.beginPath();
   ctx.fillStyle = color;
   ctx.arc(centerX, centerY, radius, 0, Math.PI * 2);

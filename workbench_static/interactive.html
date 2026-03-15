@@ -38,9 +38,9 @@
             <label for="netProfileSelect">网络配置</label>
             <select id="netProfileSelect"></select>
             <div class="field-grid">
-              <label for="interactiveFpsInput">目标 FPS</label>
+              <label for="interactiveFpsInput">状态刷新 FPS</label>
               <input id="interactiveFpsInput" type="number" min="5" step="1" value="30">
-              <label for="interactiveTicksInput">每步 Tick</label>
+              <label for="interactiveTicksInput">每次推进 Tick</label>
               <input id="interactiveTicksInput" type="number" min="1" step="1" value="1">
             </div>
             <div class="button-row">
@@ -48,7 +48,7 @@
               <button id="resetInteractiveButton" class="secondary">重置</button>
               <button id="stopInteractiveButton" class="secondary">停止</button>
             </div>
-            <p class="hint">聚焦当前页面后使用 W / A / S / D 控制，R 重置会话。</p>
+            <p class="hint">聚焦当前页面后使用 W / A / S / D 控制。页面只上传最新按键状态，模拟器会在后台按真实 Tick 持续推进，R 重置会话。</p>
             <pre id="interactiveMessage" class="mini-output"></pre>
           </section>
 

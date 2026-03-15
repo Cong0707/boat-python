@@ -96,9 +96,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--ent-coef", type=float, default=0.01)
     parser.add_argument("--vf-coef", type=float, default=0.5)
     parser.add_argument("--max-grad-norm", type=float, default=0.5)
-    parser.add_argument("--model-count", type=int, default=1)
-    parser.add_argument("--hidden-size", type=int, default=160)
-    parser.add_argument("--encoder-dim", type=int, default=80)
+    parser.add_argument("--model-count", type=int, default=1, help=argparse.SUPPRESS)
+    parser.add_argument("--hidden-size", type=int, default=192)
+    parser.add_argument("--encoder-dim", type=int, default=96)
     parser.add_argument("--checkpoint-dir", default="checkpoints")
     parser.add_argument("--save-every", type=int, default=25)
     parser.add_argument("--live-preview-path", default="artifacts/live_preview.json")
@@ -208,12 +208,41 @@ def choose_rollout_break_active_fraction(model_count: int) -> float:
     return 0.0
 
 
+def choose_rollout_storage_device(device: torch.device) -> tuple[torch.device, bool]:
+    if device.type == "cuda":
+        return torch.device("cpu"), True
+    return device, False
+
+
 def move_obs_to_device(obs: dict[str, torch.Tensor], device: torch.device) -> dict[str, torch.Tensor]:
     non_blocking = device.type == "cuda" and obs["grid"].is_pinned()
     return {
         "grid": obs["grid"].to(device, non_blocking=non_blocking),
         "state": obs["state"].to(device, non_blocking=non_blocking),
     }
+
+
+def create_transfer_stream(device: torch.device) -> torch.cuda.Stream | None:
+    if device.type != "cuda":
+        return None
+    return torch.cuda.Stream(device=device)
+
+
+def start_move_obs_to_device(
+    obs: dict[str, torch.Tensor],
+    device: torch.device,
+    transfer_stream: torch.cuda.Stream | None,
+) -> dict[str, torch.Tensor]:
+    if transfer_stream is None:
+        return move_obs_to_device(obs, device)
+    with torch.cuda.stream(transfer_stream):
+        return move_obs_to_device(obs, device)
+
+
+def wait_for_transfer_stream(device: torch.device, transfer_stream: torch.cuda.Stream | None) -> None:
+    if transfer_stream is None or device.type != "cuda":
+        return
+    torch.cuda.current_stream(device).wait_stream(transfer_stream)
 
 
 def extract_single_env_obs(obs: dict[str, torch.Tensor], env_index: int) -> dict[str, torch.Tensor]:
@@ -476,7 +505,7 @@ def maybe_resume_checkpoint(
     if expected_schema is not None:
         checkpoint_schema = checkpoint.get("schema") or {}
         mismatches: list[str] = []
-        for key in ("grid_channels", "state_features", "action_space"):
+        for key in ("grid_channels", "grid_size", "state_features", "action_space"):
             expected_value = expected_schema.get(key)
             actual_value = checkpoint_schema.get(key)
             if expected_value is None or actual_value is None:
@@ -564,6 +593,31 @@ def build_population_preview(
     return population
 
 
+def build_map_population_preview(
+    infos: list[dict[str, Any]],
+    actions_cpu: torch.Tensor,
+    env_to_worker: list[PolicyWorker],
+    env: BoatSimEnv,
+    waiting_reset: torch.Tensor,
+) -> list[dict[str, Any]]:
+    population: list[dict[str, Any]] = []
+    for env_index, info in enumerate(infos):
+        worker = env_to_worker[env_index]
+        action_index = int(actions_cpu[env_index].item())
+        population.append(
+            {
+                "env_index": int(env_index),
+                "model_index": int(worker.model_index),
+                "population_size": int(worker.population_size),
+                "action_index": action_index,
+                "action_mask": int(env.action_mask_for_index(action_index)),
+                "done": bool(waiting_reset[env_index].item()),
+                "info": compact_population_info(info),
+            }
+        )
+    return population
+
+
 def build_cohort_groups(workers: list[PolicyWorker]) -> list[list[int]]:
     if not workers:
         return []
@@ -597,50 +651,34 @@ def create_workers(
     amp_dtype: torch.dtype,
     model_config: dict[str, int],
 ) -> list[PolicyWorker]:
-    model_count = max(1, int(args.model_count))
-    if model_count > env.batch_size:
-        raise RuntimeError(
-            f"并行模型数 {model_count} 不能超过模拟器 batch_size {env.batch_size}。"
-            "请减少模型数，或用更大的 Java --batch-size 启动模拟器。"
-        )
-    workers: list[PolicyWorker] = []
-    base_envs = env.batch_size // model_count
-    extra_envs = env.batch_size % model_count
-    env_start = 0
     checkpoint_root = Path(args.checkpoint_dir)
-    for model_index in range(model_count):
-        env_count = base_envs + (1 if model_index < extra_envs else 0)
-        env_stop = env_start + env_count
-        checkpoint_dir = checkpoint_root if model_count == 1 else checkpoint_root / f"model_{model_index:02d}"
-        policy = BoatPolicy(
-            grid_channels=env.grid_channels,
-            state_dim=env.state_features,
-            action_dim=env.action_space,
-            hidden_size=model_config["hidden_size"],
-            encoder_dim=model_config["encoder_dim"],
-            architecture=model_config["architecture"],
-            transformer_layers=model_config["transformer_layers"],
-            transformer_heads=model_config["transformer_heads"],
-        ).to(device)
-        policy.prepare_for_device()
-        optimizer, optimizer_name = create_optimizer(policy, args.learning_rate, device)
-        workers.append(
-            PolicyWorker(
-                model_index=model_index,
-                population_size=model_count,
-                env_start=env_start,
-                env_stop=env_stop,
-                checkpoint_dir=checkpoint_dir,
-                policy=policy,
-                optimizer=optimizer,
-                optimizer_name=optimizer_name,
-                grad_scaler=create_grad_scaler(device, amp_enabled, amp_dtype),
-                hidden=policy.initial_state(env_count, device),
-                episode_start=torch.ones(env_count, dtype=torch.bool, device=device),
-            )
+    policy = BoatPolicy(
+        grid_channels=env.grid_channels,
+        state_dim=env.state_features,
+        action_dim=env.action_space,
+        hidden_size=model_config["hidden_size"],
+        encoder_dim=model_config["encoder_dim"],
+        architecture=model_config["architecture"],
+        transformer_layers=model_config["transformer_layers"],
+        transformer_heads=model_config["transformer_heads"],
+    ).to(device)
+    policy.prepare_for_device()
+    optimizer, optimizer_name = create_optimizer(policy, args.learning_rate, device)
+    return [
+        PolicyWorker(
+            model_index=0,
+            population_size=1,
+            env_start=0,
+            env_stop=env.batch_size,
+            checkpoint_dir=checkpoint_root,
+            policy=policy,
+            optimizer=optimizer,
+            optimizer_name=optimizer_name,
+            grad_scaler=create_grad_scaler(device, amp_enabled, amp_dtype),
+            hidden=policy.initial_state(env.batch_size, device),
+            episode_start=torch.ones(env.batch_size, dtype=torch.bool, device=device),
         )
-        env_start = env_stop
-    return workers
+    ]
 
 
 def resume_workers(
@@ -859,10 +897,12 @@ def main() -> None:
     def should_stop() -> bool:
         return stop_requested or (stop_request_path is not None and stop_request_path.exists())
 
+    workbench_base_url = args.workbench_url.rstrip("/") if args.workbench_url else None
     env = BoatSimEnv(track_path=args.track, net_profile_path=args.net_profile, host=args.host, port=args.port)
+    if workbench_base_url:
+        env.client.set_preview_target(f"{workbench_base_url}/api/simulator-preview", 33)
     obs_batch = env.reset()
     preview_env_index = max(0, min(args.live_preview_env_index, env.batch_size - 1))
-    workbench_base_url = args.workbench_url.rstrip("/") if args.workbench_url else None
     live_preview = LivePreviewWriter(
         output_path=args.live_preview_path,
         interval_seconds=args.live_preview_interval,
@@ -877,16 +917,12 @@ def main() -> None:
         every_updates=args.replay_every_updates,
         publish_url=None if not workbench_base_url else f"{workbench_base_url}/api/replay",
     )
-    resume_reference_checkpoint = discover_resume_reference_checkpoint(args)
-    if resume_reference_checkpoint is not None:
-        model_config = checkpoint_model_config(load_checkpoint_schema(resume_reference_checkpoint))
-    else:
-        model_config = resolve_model_config(
-            {
-                "hidden_size": args.hidden_size,
-                "encoder_dim": args.encoder_dim,
-            }
-        )
+    model_config = resolve_model_config(
+        {
+            "hidden_size": args.hidden_size,
+            "encoder_dim": args.encoder_dim,
+        }
+    )
     workers = create_workers(
         args=args,
         env=env,
@@ -895,6 +931,7 @@ def main() -> None:
         amp_dtype=amp_dtype,
         model_config=model_config,
     )
+    rollout_storage_device, rollout_storage_pin_memory = choose_rollout_storage_device(device)
     resolved_rollout_steps = choose_rollout_steps(args.rollout_steps, env.batch_size, len(workers))
     resolved_min_rollout_steps = choose_min_rollout_steps(resolved_rollout_steps, len(workers))
     rollout_break_active_fraction = choose_rollout_break_active_fraction(len(workers))
@@ -928,14 +965,13 @@ def main() -> None:
     optimizer_names = sorted({worker.optimizer_name for worker in workers})
     print(
         f"optimizers={','.join(optimizer_names)} amp={describe_amp_mode(device, amp_enabled, amp_dtype)} "
-        f"device={device} models={len(workers)} model_config={model_config} "
+        f"device={device} batch_envs={env.batch_size} model_config={model_config} "
+        f"rollout_storage={rollout_storage_device.type}{'_pinned' if rollout_storage_pin_memory else ''} "
         f"rollout_steps={resolved_rollout_steps} min_rollout_steps={resolved_min_rollout_steps} "
         f"ppo_epochs={args.ppo_epochs}"
     )
     if resumed_paths:
         print(f"resumed checkpoints={'; '.join(resumed_paths)} update={resume_update} total_steps={resumed_total_steps}")
-    if resume_reference_checkpoint is not None:
-        print(f"resolved model architecture from checkpoint={resume_reference_checkpoint} model_config={model_config}")
 
     config = PPOConfig(
         rollout_steps=resolved_rollout_steps,
@@ -950,7 +986,8 @@ def main() -> None:
         max_grad_norm=args.max_grad_norm,
     )
 
-    obs = move_obs_to_device(obs_batch.obs, device)
+    transfer_stream = create_transfer_stream(device)
+    obs = start_move_obs_to_device(obs_batch.obs, device, transfer_stream)
     episode_returns = torch.zeros(env.batch_size, dtype=torch.float32)
     waiting_reset = torch.zeros(env.batch_size, dtype=torch.bool)
     total_steps = resumed_total_steps
@@ -964,6 +1001,20 @@ def main() -> None:
     ended_episodes_since_log = 0
     last_completed_update = resume_update
     final_update_target = resume_update + args.updates
+    storages = {
+        worker.model_index: RolloutStorage(
+            rollout_steps=config.rollout_steps,
+            num_envs=worker.env_count,
+            grid_shape=(env.grid_channels, env.grid_size, env.grid_size),
+            state_dim=env.state_features,
+            hidden_size=worker.policy.hidden_size,
+            device=rollout_storage_device,
+            pin_memory=rollout_storage_pin_memory,
+        )
+        for worker in workers
+    }
+    if rollout_storage_pin_memory and not all(storage.pin_memory for storage in storages.values()):
+        print("rollout_storage pin_memory=off (fallback)")
 
     try:
         for update in range(resume_update + 1, final_update_target + 1):
@@ -974,17 +1025,6 @@ def main() -> None:
             rollout_steps_used = 0
             rollout_break_triggered = False
             replay_recorder.maybe_arm(update)
-            storages = {
-                worker.model_index: RolloutStorage(
-                    rollout_steps=config.rollout_steps,
-                    num_envs=worker.env_count,
-                    grid_shape=(env.grid_channels, env.grid_size, env.grid_size),
-                    state_dim=env.state_features,
-                    hidden_size=worker.policy.hidden_size,
-                    device=device,
-                )
-                for worker in workers
-            }
             for worker in workers:
                 storages[worker.model_index].set_initial_hidden(worker.hidden)
             update_timings["policy_act_calls"] = 0.0
@@ -1008,6 +1048,7 @@ def main() -> None:
                 ] = []
 
                 stage_started_at = time.perf_counter()
+                wait_for_transfer_stream(device, transfer_stream)
                 with torch.inference_mode():
                     with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
                         for worker in workers:
@@ -1047,11 +1088,17 @@ def main() -> None:
                 next_obs = step_batch.obs
                 rewards = step_batch.rewards
                 dones = step_batch.dones
-                rewards_device = rewards.to(device, non_blocking=device.type == "cuda" and rewards.is_pinned())
-                dones_device = dones.to(device, non_blocking=device.type == "cuda" and dones.is_pinned())
-                valid_device = (~waiting_before_step).to(
-                    device,
-                    non_blocking=device.type == "cuda" and rewards.is_pinned(),
+                rewards_storage = rewards.to(
+                    rollout_storage_device,
+                    non_blocking=rollout_storage_device.type == "cuda" and rewards.is_pinned(),
+                )
+                dones_storage = dones.to(
+                    rollout_storage_device,
+                    non_blocking=rollout_storage_device.type == "cuda" and dones.is_pinned(),
+                )
+                valid_storage = (~waiting_before_step).to(
+                    rollout_storage_device,
+                    non_blocking=rollout_storage_device.type == "cuda" and rewards.is_pinned(),
                 )
                 preview_reward = float(rewards[preview_env_index].item())
                 preview_done = bool(dones[preview_env_index].item())
@@ -1068,8 +1115,8 @@ def main() -> None:
 
                 stage_started_at = time.perf_counter()
                 for worker, worker_obs, actions, logprobs, values, next_hidden in worker_step_outputs:
-                    worker_rewards = worker.slice_tensor(rewards_device)
-                    worker_dones = worker.slice_tensor(dones_device)
+                    worker_rewards = worker.slice_tensor(rewards_storage)
+                    worker_dones = worker.slice_tensor(dones_storage)
                     storages[worker.model_index].add(
                         step=step,
                         obs=worker_obs,
@@ -1078,7 +1125,7 @@ def main() -> None:
                         values=values,
                         rewards=worker_rewards,
                         dones=worker_dones,
-                        valid=worker.slice_tensor(valid_device),
+                        valid=worker.slice_tensor(valid_storage),
                         episode_starts=worker.episode_start,
                     )
                     worker.hidden = next_hidden
@@ -1175,11 +1222,18 @@ def main() -> None:
                     worker_episode_start = worker.slice_tensor(next_episode_start_device)
                     worker.hidden = worker.policy.mask_hidden(worker.hidden, worker_episode_start)
                     worker.episode_start = worker_episode_start
-                obs = move_obs_to_device(next_obs, device)
+                obs = start_move_obs_to_device(next_obs, device, transfer_stream)
                 stage_started_at = time.perf_counter()
                 if should_publish_preview and live_preview_obs is not None and live_preview_info is not None and current_infos is not None:
                     population_preview = build_population_preview(
                         tracked_population_envs,
+                        current_infos,
+                        actions_cpu,
+                        env_to_worker,
+                        env,
+                        waiting_reset,
+                    )
+                    map_population_preview = build_map_population_preview(
                         current_infos,
                         actions_cpu,
                         env_to_worker,
@@ -1198,6 +1252,7 @@ def main() -> None:
                         episode_return=float(episode_returns[preview_env_index].item()),
                         steps_per_second=last_steps_per_second,
                         population=population_preview,
+                        map_population=map_population_preview,
                         model_index=preview_worker.model_index,
                         population_size=preview_worker.population_size,
                         terminal_reason=preview_terminal_reason,
@@ -1267,7 +1322,7 @@ def main() -> None:
                 update=update,
                 total_steps=total_steps,
             )
-            inherited_best_label = inherit_best_worker(workers)
+            inherit_best_worker(workers)
 
             now = time.time()
             if now - last_log >= 1.0 or update == 1:
@@ -1277,17 +1332,16 @@ def main() -> None:
                     key: value / max(1, updates_since_log)
                     for key, value in timing_sums_since_log.items()
                 }
-                best_worker_label, best_worker_return = describe_best_worker(workers)
+                _, best_worker_return = describe_best_worker(workers)
                 print(
-                    f"update={update} total_steps={total_steps} models={len(workers)} "
+                    f"update={update} total_steps={total_steps} batch_envs={env.batch_size} "
                     f"policy_loss={metrics['policy_loss']:.4f} value_loss={metrics['value_loss']:.4f} "
                     f"entropy={metrics['entropy']:.4f} steps_per_second={steps_per_second:.1f} "
                     f"rollout={int(round(metrics.get('rollout_steps_used', config.rollout_steps)))}/{config.rollout_steps} "
                     f"ppo_ep={int(round(metrics.get('epochs_used', args.ppo_epochs)))} "
                     f"valid={metrics.get('valid_fraction', 1.0) * 100.0:.1f}% "
                     f"episodes={ended_episodes_since_log} "
-                    f"best_model={best_worker_label} best_return={best_worker_return} "
-                    f"inherit_best={inherited_best_label or '-'} "
+                    f"best_return={best_worker_return} "
                     f"timings=\"{format_timing_summary(average_timings)}\""
                 )
                 total_steps_since_log = 0
@@ -1306,12 +1360,12 @@ def main() -> None:
                     update=update,
                     total_steps=total_steps,
                     champion_snapshot=champion_snapshot,
-                    prefer_champion=False,
+                    prefer_champion=True,
                 )
                 checkpoint_seconds = time.perf_counter() - stage_started_at
                 latest_timing_snapshot = dict(latest_timing_snapshot or {})
                 latest_timing_snapshot["checkpoint_seconds"] = checkpoint_seconds
-                print(f"saved latest checkpoint to {checkpoint_paths[0]}")
+                print(f"saved best-so-far checkpoint to {checkpoint_paths[0]}")
         if last_completed_update >= final_update_target and not should_stop():
             final_paths = save_worker_checkpoints(
                 workers=workers,

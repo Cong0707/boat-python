@@ -137,6 +137,7 @@ class LivePreviewWriter:
         episode_return: float,
         steps_per_second: float | None,
         population: list[dict[str, Any]] | None = None,
+        map_population: list[dict[str, Any]] | None = None,
         model_index: int | None = None,
         population_size: int | None = None,
         timings: dict[str, float] | None = None,
@@ -152,10 +153,7 @@ class LivePreviewWriter:
             "source": "train.py",
             "timestamp": now,
             "env_index": self.env_index,
-            "obs": {
-                "grid": obs["grid"][obs_index].tolist(),
-                "state": obs["state"][obs_index].tolist(),
-            },
+            "obs": self._serialize_obs(obs, obs_index),
             "reward": float(reward),
             "done": bool(done),
             "action": int(action_mask),
@@ -171,6 +169,8 @@ class LivePreviewWriter:
         }
         if population:
             payload["population"] = [dict(item) for item in population]
+        if map_population:
+            payload["map_population"] = [dict(item) for item in map_population]
         if model_index is not None:
             payload["training"]["model_index"] = int(model_index)
         if population_size is not None:
@@ -185,6 +185,16 @@ class LivePreviewWriter:
         self._publisher.submit(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
         self._track_sent = True
         return True
+
+    @staticmethod
+    def _serialize_obs(obs: dict[str, "torch.Tensor"], obs_index: int) -> dict[str, Any]:
+        grid = obs["grid"][obs_index]
+        return {
+            "grid": None,
+            "grid_size": int(grid.shape[-1]),
+            "grid_channels": int(grid.shape[-3]),
+            "state": obs["state"][obs_index].tolist(),
+        }
 
     def close(self) -> None:
         self._publisher.close()
@@ -328,10 +338,7 @@ class ReplayRecorder:
             "model_index": self.active_model_index,
             "population_size": self.active_population_size,
             "info": dict(info),
-            "obs": {
-                "grid": obs["grid"][obs_index].tolist(),
-                "state": obs["state"][obs_index].tolist(),
-            },
+            "obs": LivePreviewWriter._serialize_obs(obs, obs_index),
         }
 
     def _finalize(self, *, info: dict[str, Any], episode_return: float, update: int) -> None:

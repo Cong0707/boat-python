@@ -50,7 +50,6 @@ TRAIN_OPTION_KEYS = (
     "ent_coef",
     "vf_coef",
     "max_grad_norm",
-    "model_count",
     "hidden_size",
     "encoder_dim",
     "save_every",
@@ -333,7 +332,16 @@ class TrainingManager:
                 "net_profile_path": _project_relpath(net_profile_path),
                 "options": copy.deepcopy(options),
             }
-            self.proc.start(command, cwd=PROJECT_ROOT, env={"PYTHONUNBUFFERED": "1"})
+            process_env = {
+                "PYTHONUNBUFFERED": "1",
+            }
+            if sys.platform != "win32":
+                process_env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+            self.proc.start(
+                command,
+                cwd=PROJECT_ROOT,
+                env=process_env,
+            )
             return self.status()
 
     def stop(self) -> dict[str, Any]:
@@ -415,7 +423,10 @@ class TrainingManager:
 
 
 class InteractiveSessionManager:
-    def __init__(self) -> None:
+    REALTIME_TICK_SECONDS = 0.05
+
+    def __init__(self, *, workbench_url: str) -> None:
+        self.workbench_url = workbench_url.rstrip("/")
         self.client: BoatSimClient | None = None
         self.track: dict[str, Any] | None = None
         self.track_path: str | None = None
@@ -424,7 +435,15 @@ class InteractiveSessionManager:
         self.simulator_port: int | None = None
         self.env_index = 0
         self.last_frame: dict[str, Any] | None = None
+        self.control_action = 0
+        self.ticks_per_update = 1
+        self.loop_interval_seconds = self.REALTIME_TICK_SECONDS
+        self.started_at: float | None = None
+        self.last_error: str | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._stop_event: threading.Event | None = None
         self._lock = threading.RLock()
+        self._client_lock = threading.Lock()
 
     def start(
         self,
@@ -435,23 +454,37 @@ class InteractiveSessionManager:
         track: dict[str, Any],
         net_profile_path: Path,
         env_index: int,
+        ticks_per_update: int,
     ) -> dict[str, Any]:
-        with self._lock:
-            self.stop()
-            _require_simulator(simulator_host, simulator_port, timeout=2.0)
-            client = BoatSimClient(host=simulator_host, port=simulator_port)
+        self.stop()
+        _require_simulator(simulator_host, simulator_port, timeout=2.0)
+        client = BoatSimClient(host=simulator_host, port=simulator_port)
+        try:
+            client.init()
+            client.load_track(str(track_path))
+            client.set_net_profile(str(net_profile_path))
+            client.set_preview_target(f"{self.workbench_url}/api/simulator-preview", 33)
+            initial_frame = self._decorate_frame(
+                client.reset_single(env_index=env_index, debug=True),
+                action=0,
+            )
+            client.set_single_action(env_index=env_index, action=0)
+            client.start_realtime(interval_ms=max(16, round(self.REALTIME_TICK_SECONDS * 1000.0 * max(1, int(ticks_per_update)))))
+        except Exception:
             try:
-                client.init()
-                client.load_track(str(track_path))
-                client.set_net_profile(str(net_profile_path))
-                self.last_frame = client.reset_single(env_index=env_index, debug=True)
+                client.close()
             except Exception:
-                try:
-                    client.close()
-                except Exception:
-                    pass
-                raise
+                pass
+            raise
 
+        stop_event = threading.Event()
+        loop_thread = threading.Thread(
+            target=self._loop,
+            args=(stop_event,),
+            name="interactive_realtime_loop",
+            daemon=True,
+        )
+        with self._lock:
             self.client = client
             self.track = copy.deepcopy(track)
             self.track_path = _project_relpath(track_path)
@@ -459,32 +492,57 @@ class InteractiveSessionManager:
             self.simulator_host = simulator_host
             self.simulator_port = int(simulator_port)
             self.env_index = int(env_index)
-            return self.status()
+            self.control_action = 0
+            self.ticks_per_update = max(1, int(ticks_per_update))
+            self.loop_interval_seconds = self.REALTIME_TICK_SECONDS * float(self.ticks_per_update)
+            self.last_frame = initial_frame
+            self.last_error = None
+            self.started_at = _now()
+            self._stop_event = stop_event
+            self._loop_thread = loop_thread
+        loop_thread.start()
+        return self.status()
 
     def reset(self) -> dict[str, Any]:
         with self._lock:
             client = self._require_client()
-            self.last_frame = client.reset_single(env_index=self.env_index, debug=True)
+            env_index = self.env_index
+            control_action = self.control_action
+        with self._client_lock:
+            frame = client.reset_single(env_index=env_index, debug=True)
+            client.set_single_action(env_index=env_index, action=control_action)
+        with self._lock:
+            if self.client is client:
+                self.last_frame = self._decorate_frame(frame, action=control_action)
+                self.last_error = None
             return self.status()
 
     def step(self, action: int, ticks: int) -> dict[str, Any]:
+        return self.control(action=int(action), ticks=ticks)
+
+    def control(self, action: int, ticks: int | None = None) -> dict[str, Any]:
         with self._lock:
             client = self._require_client()
-            self.last_frame = client.step_single(
-                action=int(action),
-                env_index=self.env_index,
-                ticks=max(1, int(ticks)),
-                debug=True,
-            )
+            env_index = self.env_index
+            self.control_action = int(action) & 0x0F
+            if ticks is not None:
+                self.ticks_per_update = max(1, int(ticks))
+                self.loop_interval_seconds = self.REALTIME_TICK_SECONDS * float(self.ticks_per_update)
+            current_action = self.control_action
+            interval_ms = max(16, round(self.loop_interval_seconds * 1000.0))
+        with self._client_lock:
+            client.set_single_action(env_index=env_index, action=current_action)
+            client.start_realtime(interval_ms=interval_ms)
+        with self._lock:
             return self.status()
 
     def stop(self) -> dict[str, Any]:
         with self._lock:
-            if self.client is not None:
-                try:
-                    self.client.close()
-                except Exception:
-                    pass
+            stop_event = self._stop_event
+            loop_thread = self._loop_thread
+            client = self.client
+            self._stop_event = None
+            self._loop_thread = None
             self.client = None
             self.track = None
             self.last_frame = None
@@ -493,17 +551,42 @@ class InteractiveSessionManager:
             self.simulator_host = None
             self.simulator_port = None
             self.env_index = 0
-            return self.status()
+            self.control_action = 0
+            self.ticks_per_update = 1
+            self.loop_interval_seconds = self.REALTIME_TICK_SECONDS
+            self.started_at = None
+            self.last_error = None
+        if stop_event is not None:
+            stop_event.set()
+        if loop_thread is not None and loop_thread.is_alive() and loop_thread is not threading.current_thread():
+            loop_thread.join(timeout=2.0)
+        if client is not None:
+            with self._client_lock:
+                try:
+                    client.stop_realtime()
+                except Exception:
+                    pass
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        return self.status()
 
     def status(self) -> dict[str, Any]:
+        loop_thread = self._loop_thread
         return {
-            "active": self.client is not None,
+            "active": self.client is not None and loop_thread is not None and loop_thread.is_alive(),
             "track": copy.deepcopy(self.track),
             "track_path": self.track_path,
             "net_profile_path": self.net_profile_path,
             "simulator_host": self.simulator_host,
             "simulator_port": self.simulator_port,
             "env_index": self.env_index,
+            "control_action": self.control_action,
+            "ticks_per_update": self.ticks_per_update,
+            "loop_interval_ms": round(self.loop_interval_seconds * 1000.0, 1),
+            "started_at": self.started_at,
+            "last_error": self.last_error,
             "frame": copy.deepcopy(self.last_frame),
         }
 
@@ -511,6 +594,51 @@ class InteractiveSessionManager:
         if self.client is None:
             raise RuntimeError("交互会话尚未启动。")
         return self.client
+
+    def _loop(self, stop_event: threading.Event) -> None:
+        next_deadline = time.perf_counter()
+        while not stop_event.is_set():
+            with self._lock:
+                client = self.client
+                env_index = self.env_index
+                action = self.control_action
+                ticks_per_update = self.ticks_per_update
+                interval_seconds = self.loop_interval_seconds
+                current_frame = self.last_frame
+            if client is None:
+                return
+            try:
+                with self._client_lock:
+                    frame = client.get_state(env_index=env_index, debug=True)
+            except Exception as exc:
+                with self._lock:
+                    if self._stop_event is stop_event:
+                        self.last_error = str(exc)
+                        self.client = None
+                        self._loop_thread = None
+                        self._stop_event = None
+                with self._client_lock:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                return
+            with self._lock:
+                if self._stop_event is stop_event and self.client is client:
+                    self.last_frame = self._decorate_frame(frame, action=action)
+                    self.last_error = None
+            next_deadline += max(self.REALTIME_TICK_SECONDS, interval_seconds)
+            now = time.perf_counter()
+            if next_deadline < now:
+                next_deadline = now
+            stop_event.wait(max(0.0, next_deadline - now))
+
+    def _decorate_frame(self, frame: dict[str, Any], *, action: int) -> dict[str, Any]:
+        result = copy.deepcopy(frame)
+        result["timestamp"] = _now()
+        result["action_mask"] = int(action) & 0x0F
+        result["action"] = int(action) & 0x0F
+        return result
 
 
 @dataclass
@@ -544,7 +672,10 @@ class WorkbenchState:
             stop_request_path=ARTIFACTS_DIR / "training_stop.request",
             workbench_url=workbench_url,
         )
-        self.interactive = InteractiveSessionManager()
+        self.interactive = InteractiveSessionManager(workbench_url=workbench_url)
+        self._simulator_preview_lock = threading.RLock()
+        self._simulator_preview_payload: dict[str, Any] | None = None
+        self._simulator_preview_track: dict[str, Any] | None = None
 
     def simulator_status(self) -> dict[str, Any]:
         return _probe_simulator(self.simulator_host, self.simulator_port)
@@ -612,6 +743,7 @@ class WorkbenchState:
             "training": self.training.status(include_logs=include_logs),
             "interactive": self.interactive.status(),
             "live_preview_available": self.training.live_preview() is not None,
+            "simulator_preview_available": self.simulator_preview() is not None,
             "replay_available": self.training.replay() is not None,
         }
 
@@ -620,6 +752,24 @@ class WorkbenchState:
 
     def training_replay(self) -> dict[str, Any] | None:
         return self.training.replay()
+
+    def publish_simulator_preview(self, payload: dict[str, Any]) -> None:
+        with self._simulator_preview_lock:
+            self._simulator_preview_payload = copy.deepcopy(payload)
+            if "track" in payload and payload["track"] is not None:
+                self._simulator_preview_track = payload["track"]
+
+    def simulator_preview(self, *, include_track: bool = False) -> dict[str, Any] | None:
+        with self._simulator_preview_lock:
+            payload = self._simulator_preview_payload
+            track = self._simulator_preview_track
+        if payload is None:
+            return None
+        if include_track and "track" not in payload and track is not None:
+            merged = dict(payload)
+            merged["track"] = track
+            return merged
+        return payload
 
     def start_training(self, body: dict[str, Any]) -> dict[str, Any]:
         track_path, _track = self._materialize_track_source(body, purpose="training")
@@ -652,6 +802,7 @@ class WorkbenchState:
             track=track,
             net_profile_path=net_profile_path,
             env_index=env_index,
+            ticks_per_update=max(1, int(body.get("ticks", 1))),
         )
 
     def _materialize_track_source(self, body: dict[str, Any], *, purpose: str) -> tuple[Path, dict[str, Any]]:
@@ -720,6 +871,13 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json(state.start_interactive(body))
             elif parsed.path == "/api/interactive/reset":
                 self._send_json(state.interactive.reset())
+            elif parsed.path == "/api/interactive/control":
+                self._send_json(
+                    state.interactive.control(
+                        int(body.get("action", 0)),
+                        int(body["ticks"]) if "ticks" in body and body.get("ticks") not in (None, "") else None,
+                    )
+                )
             elif parsed.path == "/api/interactive/step":
                 self._send_json(
                     state.interactive.step(
@@ -735,6 +893,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 self._send_json(state.training.stop())
             elif parsed.path == "/api/live-preview":
                 state.training.publish_live_preview(body)
+                self._send_json({"ok": True})
+            elif parsed.path == "/api/simulator-preview":
+                state.publish_simulator_preview(body)
                 self._send_json({"ok": True})
             elif parsed.path == "/api/replay":
                 state.training.publish_replay(body)
@@ -782,6 +943,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             elif parsed.path == "/api/live-preview":
                 include_track = query.get("with_track", ["0"])[0] in {"1", "true", "yes"}
                 self._send_json({"preview": state.training_live_preview(include_track=include_track)})
+            elif parsed.path == "/api/simulator-preview":
+                include_track = query.get("with_track", ["0"])[0] in {"1", "true", "yes"}
+                self._send_json({"preview": state.simulator_preview(include_track=include_track)})
             elif parsed.path == "/api/replay":
                 self._send_json({"replay": state.training_replay()})
             elif parsed.path == "/api/interactive/state":
