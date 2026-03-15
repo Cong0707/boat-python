@@ -1,0 +1,304 @@
+{
+  "width": 420,
+  "height": 530,
+  "tile_size": 1.0,
+  "generated_layout": {
+    "type": "polyline_road",
+    "road_half_width": 7.5,
+    "road_tile": "B",
+    "fill_tile": "#"
+  },
+  "spawn": {
+    "x": 30.5,
+    "z": 36.5,
+    "yaw_deg": -90.0
+  },
+  "spawn_set": [
+    {
+      "x": 30.5,
+      "z": 36.5,
+      "yaw_deg": -90.0
+    },
+    {
+      "x": 33.5,
+      "z": 36.5,
+      "yaw_deg": -90.0
+    },
+    {
+      "x": 36.5,
+      "z": 36.5,
+      "yaw_deg": -90.0
+    }
+  ],
+  "goal": {
+    "x": 28.5,
+    "z": 506.5,
+    "radius": 6.0
+  },
+  "checkpoints": [
+    {
+      "x": 390.5,
+      "z": 112.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 150.5,
+      "z": 224.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 336.5,
+      "z": 316.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 172.5,
+      "z": 408.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 298.5,
+      "z": 494.5,
+      "radius": 6.0,
+      "reward": 24.0
+    }
+  ],
+  "centerline": [
+    [
+      30.5,
+      36.5
+    ],
+    [
+      110.5,
+      36.5
+    ],
+    [
+      166.5,
+      48.5
+    ],
+    [
+      246.5,
+      28.5
+    ],
+    [
+      334.5,
+      40.5
+    ],
+    [
+      372.5,
+      54.5
+    ],
+    [
+      390.5,
+      82.5
+    ],
+    [
+      390.5,
+      112.5
+    ],
+    [
+      368.5,
+      132.5
+    ],
+    [
+      318.5,
+      144.5
+    ],
+    [
+      244.5,
+      126.5
+    ],
+    [
+      184.5,
+      152.5
+    ],
+    [
+      102.5,
+      136.5
+    ],
+    [
+      34.5,
+      136.5
+    ],
+    [
+      18.5,
+      152.5
+    ],
+    [
+      18.5,
+      182.5
+    ],
+    [
+      36.5,
+      210.5
+    ],
+    [
+      76.5,
+      224.5
+    ],
+    [
+      150.5,
+      224.5
+    ],
+    [
+      198.5,
+      244.5
+    ],
+    [
+      252.5,
+      202.5
+    ],
+    [
+      316.5,
+      222.5
+    ],
+    [
+      386.5,
+      222.5
+    ],
+    [
+      402.5,
+      240.5
+    ],
+    [
+      402.5,
+      270.5
+    ],
+    [
+      382.5,
+      296.5
+    ],
+    [
+      336.5,
+      316.5
+    ],
+    [
+      266.5,
+      316.5
+    ],
+    [
+      212.5,
+      292.5
+    ],
+    [
+      156.5,
+      330.5
+    ],
+    [
+      82.5,
+      316.5
+    ],
+    [
+      34.5,
+      316.5
+    ],
+    [
+      18.5,
+      334.5
+    ],
+    [
+      18.5,
+      366.5
+    ],
+    [
+      40.5,
+      392.5
+    ],
+    [
+      88.5,
+      408.5
+    ],
+    [
+      172.5,
+      408.5
+    ],
+    [
+      224.5,
+      384.5
+    ],
+    [
+      290.5,
+      418.5
+    ],
+    [
+      358.5,
+      408.5
+    ],
+    [
+      392.5,
+      422.5
+    ],
+    [
+      404.5,
+      448.5
+    ],
+    [
+      396.5,
+      474.5
+    ],
+    [
+      364.5,
+      494.5
+    ],
+    [
+      298.5,
+      494.5
+    ],
+    [
+      242.5,
+      472.5
+    ],
+    [
+      188.5,
+      504.5
+    ],
+    [
+      112.5,
+      490.5
+    ],
+    [
+      54.5,
+      494.5
+    ],
+    [
+      28.5,
+      506.5
+    ]
+  ],
+  "reward_config": {
+    "progress_scale": 52.0,
+    "time_penalty": 0.09,
+    "wall_penalty": 2.5,
+    "conflict_action_penalty": 0.08,
+    "yaw_speed_penalty": 0.35,
+    "yaw_speed_limit": 26.0,
+    "checkpoint_reward": 22.0,
+    "goal_reward": 160.0,
+    "stagnation_penalty": -25.0,
+    "max_stagnation_steps": 85,
+    "speed_reward_scale": 0.2,
+    "center_reward_scale": 0.5,
+    "center_reward_radius": 4.8,
+    "reverse_penalty_scale": 1.1,
+    "stop_penalty": 0.14,
+    "stop_speed_threshold": 0.05,
+    "spin_penalty_scale": 0.0,
+    "spin_speed_threshold": 0.14,
+    "heading_penalty_scale": 1.6,
+    "heading_penalty_start_deg": 16.0,
+    "u_turn_penalty_scale": 0.0,
+    "straight_turn_penalty_scale": 5.8,
+    "straight_turn_speed_threshold": 0.06,
+    "straight_turn_angle_deg": 10.0,
+    "drift_reward_scale": 0.26,
+    "drift_speed_threshold": 0.08,
+    "drift_curve_angle_deg": 15.0,
+    "drift_target_slip": 0.24,
+    "drift_slip_tolerance": 0.18
+  },
+  "episode_limit": 5200
+}
