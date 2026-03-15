@@ -373,3 +373,33 @@ python .\export_onnx.py `
 - 工作台只会停止 Python 训练进程，不会停止 Java 模拟器。
 - 训练预览和回放优先走内存 HTTP 回传；如果你手动运行训练脚本，也可以退回到 `artifacts/` 文件。
 - `artifacts/workbench_training_track.json` 与 `artifacts/workbench_interactive_track.json` 是工作台临时产物，不是主赛道源文件。
+
+## 参考文献
+
+下面这些文献不是“原样照搬”的实现说明，而是这次观测、编码器和训练结构改造时直接参考过的主思路来源：
+
+1. John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, Oleg Klimov. *Proximal Policy Optimization Algorithms*. arXiv, 2017.
+   链接：<https://arxiv.org/abs/1707.06347>
+   对应关系：当前训练主算法仍然是 PPO，rollout + minibatch update 的训练骨架直接建立在这篇工作上。
+
+2. Karl W. Cobbe, Jacob Hilton, Oleg Klimov, John Schulman. *Phasic Policy Gradient*. ICML 2021.
+   链接：<https://proceedings.mlr.press/v139/cobbe21a.html>
+   对应关系：虽然当前实现不是 PPG，但 actor / critic 分塔、尽量降低 value 对 policy 干扰的思路，参考了这类“策略和值函数解耦”的方向。
+
+3. Mark Sandler, Andrew Howard, Menglong Zhu, Andrey Zhmoginov, Liang-Chieh Chen. *MobileNetV2: Inverted Residuals and Linear Bottlenecks*. CVPR 2018.
+   链接：<https://openaccess.thecvf.com/content_cvpr_2018/html/Sandler_MobileNetV2_Inverted_Residuals_CVPR_2018_paper.html>
+   对应关系：`scan_ring_v2` 里早期下采样、轻量主干、depthwise-separable 卷积这类“优先保证吞吐和连续算力占用”的结构取向，主要参考这类高效卷积网络设计。
+
+4. Ethan Perez, Florian Strub, Harm de Vries, Vincent Dumoulin, Aaron Courville. *FiLM: Visual Reasoning with a General Conditioning Layer*. AAAI 2018.
+   链接：<https://aaai.org/papers/11671-film-visual-reasoning-with-a-general-conditioning-layer/>
+   对应关系：当前 `scan_ring_v2` 没有只把状态向量在末尾简单拼接，而是先编码成 context，再对扫描特征做 feature-wise modulation，这部分思路直接参考了 FiLM。
+
+5. Wenyuan Zeng, Wenjie Luo, Simon Suo, Abbas Sadat, Bin Yang, Sergio Casas, Raquel Urtasun. *End-To-End Interpretable Neural Motion Planner*. CVPR 2019.
+   链接：<https://openaccess.thecvf.com/content_CVPR_2019/html/Zeng_End-To-End_Interpretable_Neural_Motion_Planner_CVPR_2019_paper.html>
+   对应关系：这次 break change 的整体方向不是继续把问题当“图像分类”做，而是更接近自动驾驶 / 运动规划中的“传感输入 + 低维控制”思路；尤其是把观测压到更接近传感环扫描、把重点放在控制稳定性而不是重建局部地图。
+
+6. 另外，本项目当前使用的是“Minecraft 冰船控制”这一强约束任务，所以最终实现只借鉴了上述论文中的局部思想：
+   - 没有复刻它们的完整任务定义；
+   - 没有照搬它们的原始网络结构；
+   - 也没有引入额外的多传感器、高清地图或监督标签流水线。
+   当前代码中的结构调整，本质上还是围绕本项目自己的 Java 物理模拟器、环形距离观测和 PPO 训练链路做的工程化改写。
