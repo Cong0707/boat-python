@@ -394,6 +394,8 @@
     "stop_speed_threshold": 0.05,
     "spin_penalty_scale": 0.45,
     "spin_speed_threshold": 0.16,
+    "spin_loop_straight_limit": 0,
+    "spin_loop_curve_limit": 1,
     "heading_penalty_scale": 1.2,
     "heading_penalty_start_deg": 20.0,
     "u_turn_penalty_scale": 1.6,
