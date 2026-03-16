@@ -1,0 +1,282 @@
+{
+  "width": 480,
+  "height": 340,
+  "tile_size": 1.0,
+  "generated_layout": {
+    "type": "polyline_road",
+    "road_half_width": 7.5,
+    "road_tile": "B",
+    "fill_tile": "#"
+  },
+  "spawn": {
+    "x": 277.5,
+    "z": 309.5,
+    "yaw_deg": 180.0
+  },
+  "spawn_set": [
+    {
+      "x": 277.5,
+      "z": 309.5,
+      "yaw_deg": 180.0
+    },
+    {
+      "x": 277.5,
+      "z": 306.5,
+      "yaw_deg": 180.0
+    },
+    {
+      "x": 277.5,
+      "z": 303.5,
+      "yaw_deg": 180.0
+    }
+  ],
+  "goal": {
+    "x": 402.5,
+    "z": 312.5,
+    "radius": 6.0
+  },
+  "checkpoints": [
+    {
+      "x": 367.5,
+      "z": 297.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 260.5,
+      "z": 317.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 17.5,
+      "z": 182.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 247.5,
+      "z": 22.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 422.5,
+      "z": 147.5,
+      "radius": 6.0,
+      "reward": 24.0
+    },
+    {
+      "x": 462.5,
+      "z": 297.5,
+      "radius": 6.0,
+      "reward": 24.0
+    }
+  ],
+  "centerline": [
+    [
+      277.5,
+      309.5
+    ],
+    [
+      277.5,
+      217.5
+    ],
+    [
+      302.5,
+      217.5
+    ],
+    [
+      302.5,
+      262.5
+    ],
+    [
+      367.5,
+      262.5
+    ],
+    [
+      367.5,
+      297.5
+    ],
+    [
+      262.5,
+      297.5
+    ],
+    [
+      262.5,
+      272.5
+    ],
+    [
+      237.5,
+      237.5
+    ],
+    [
+      217.5,
+      237.5
+    ],
+    [
+      217.5,
+      272.5
+    ],
+    [
+      227.5,
+      272.5
+    ],
+    [
+      227.5,
+      237.5
+    ],
+    [
+      257.5,
+      237.5
+    ],
+    [
+      260.5,
+      307.5
+    ],
+    [
+      260.5,
+      317.5
+    ],
+    [
+      142.5,
+      312.5
+    ],
+    [
+      142.5,
+      282.5
+    ],
+    [
+      102.5,
+      247.5
+    ],
+    [
+      87.5,
+      247.5
+    ],
+    [
+      67.5,
+      262.5
+    ],
+    [
+      17.5,
+      262.5
+    ],
+    [
+      17.5,
+      182.5
+    ],
+    [
+      42.5,
+      122.5
+    ],
+    [
+      62.5,
+      107.5
+    ],
+    [
+      117.5,
+      107.5
+    ],
+    [
+      152.5,
+      137.5
+    ],
+    [
+      162.5,
+      137.5
+    ],
+    [
+      167.5,
+      67.5
+    ],
+    [
+      247.5,
+      22.5
+    ],
+    [
+      432.5,
+      22.5
+    ],
+    [
+      462.5,
+      52.5
+    ],
+    [
+      462.5,
+      87.5
+    ],
+    [
+      427.5,
+      107.5
+    ],
+    [
+      422.5,
+      147.5
+    ],
+    [
+      377.5,
+      157.5
+    ],
+    [
+      377.5,
+      177.5
+    ],
+    [
+      432.5,
+      182.5
+    ],
+    [
+      432.5,
+      247.5
+    ],
+    [
+      462.5,
+      247.5
+    ],
+    [
+      462.5,
+      297.5
+    ],
+    [
+      402.5,
+      312.5
+    ],
+    [
+      277.5,
+      307.5
+    ]
+  ],
+  "reward_config": {
+    "progress_scale": 52.0,
+    "time_penalty": 0.09,
+    "wall_penalty": 2.5,
+    "conflict_action_penalty": 0.08,
+    "yaw_speed_penalty": 0.35,
+    "yaw_speed_limit": 26.0,
+    "checkpoint_reward": 22.0,
+    "goal_reward": 160.0,
+    "stagnation_penalty": -25.0,
+    "max_stagnation_steps": 85,
+    "speed_reward_scale": 0.2,
+    "center_reward_scale": 0.5,
+    "center_reward_radius": 4.8,
+    "reverse_penalty_scale": 1.1,
+    "stop_penalty": 0.14,
+    "stop_speed_threshold": 0.05,
+    "spin_penalty_scale": 0.0,
+    "spin_speed_threshold": 0.14,
+    "heading_penalty_scale": 1.6,
+    "heading_penalty_start_deg": 16.0,
+    "u_turn_penalty_scale": 0.0,
+    "straight_turn_penalty_scale": 5.8,
+    "straight_turn_speed_threshold": 0.06,
+    "straight_turn_angle_deg": 10.0,
+    "drift_reward_scale": 0.26,
+    "drift_speed_threshold": 0.08,
+    "drift_curve_angle_deg": 15.0,
+    "drift_target_slip": 0.24,
+    "drift_slip_tolerance": 0.18
+  },
+  "episode_limit": 5000
+}

@@ -13,6 +13,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--opset-version", type=int, default=18)
     return parser.parse_args()
 
 
@@ -42,7 +43,9 @@ def main() -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     batch = 1
-    grid = torch.zeros(batch, int(schema["grid_channels"]), int(schema["grid_size"]), int(schema["grid_size"]), device=device)
+    grid_height = int(schema.get("grid_height") or schema["grid_size"])
+    grid_width = int(schema.get("grid_width") or schema["grid_size"])
+    grid = torch.zeros(batch, int(schema["grid_channels"]), grid_height, grid_width, device=device)
     state = torch.zeros(batch, int(schema["state_features"]), device=device)
     hidden_h = torch.zeros(1, batch, policy.hidden_size, device=device)
     hidden_c = torch.zeros(1, batch, policy.hidden_size, device=device)
@@ -54,20 +57,9 @@ def main() -> None:
         output_path.as_posix(),
         input_names=["grid", "state", "hidden_h", "hidden_c", "episode_start"],
         output_names=["logits", "value", "next_hidden_h", "next_hidden_c"],
-        dynamic_axes={
-            "grid": {0: "batch"},
-            "state": {0: "batch"},
-            "hidden_h": {1: "batch"},
-            "hidden_c": {1: "batch"},
-            "episode_start": {0: "batch"},
-            "logits": {0: "batch"},
-            "value": {0: "batch"},
-            "next_hidden_h": {1: "batch"},
-            "next_hidden_c": {1: "batch"},
-        },
-        opset_version=17,
+        opset_version=max(18, int(args.opset_version)),
     )
-    print(f"exported ONNX model to {output_path}")
+    print(f"exported ONNX model to {output_path} with opset {max(18, int(args.opset_version))}")
 
 
 if __name__ == "__main__":

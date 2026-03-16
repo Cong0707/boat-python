@@ -23,6 +23,8 @@ const REWARD_FIELDS = [
   ["stop_speed_threshold", "停止阈值"],
   ["spin_penalty_scale", "转圈惩罚"],
   ["spin_speed_threshold", "转圈阈值"],
+  ["spin_loop_straight_limit", "直道转圈上限"],
+  ["spin_loop_curve_limit", "弯道转圈上限"],
   ["heading_penalty_scale", "方向惩罚"],
   ["heading_penalty_start_deg", "方向起罚角"],
   ["u_turn_penalty_scale", "掉头惩罚"],
@@ -50,6 +52,8 @@ const DEFAULT_REWARD_CONFIG = {
   stop_speed_threshold: 0.05,
   spin_penalty_scale: 0.45,
   spin_speed_threshold: 0.16,
+  spin_loop_straight_limit: 2,
+  spin_loop_curve_limit: 4,
   heading_penalty_scale: 1.2,
   heading_penalty_start_deg: 20.0,
   u_turn_penalty_scale: 1.6,
@@ -64,6 +68,7 @@ const DEFAULT_REWARD_CONFIG = {
   stagnation_penalty: -1.0,
   max_stagnation_steps: 80,
 };
+const INTEGER_REWARD_KEYS = new Set(["max_stagnation_steps", "spin_loop_straight_limit", "spin_loop_curve_limit"]);
 
 const dom = {
   simulatorStatus: document.getElementById("simulatorStatus"),
@@ -568,7 +573,7 @@ function normalizeTrack(track) {
   const rewardConfigSource = source.reward_config || {};
   const rewardConfig = {};
   for (const [key, fallback] of Object.entries(DEFAULT_REWARD_CONFIG)) {
-    rewardConfig[key] = key === "max_stagnation_steps"
+    rewardConfig[key] = INTEGER_REWARD_KEYS.has(key)
       ? Math.max(1, Math.round(Common.toNumber(rewardConfigSource[key], fallback)))
       : Common.toNumber(rewardConfigSource[key], fallback);
   }
@@ -619,13 +624,13 @@ function renderTrackForms() {
   dom.tileSizeInput.value = Common.formatNumber(state.track.tile_size, 2);
   renderFieldGrid(dom.rewardFields, REWARD_FIELDS.map(([key, label]) => ({
     label,
-    value: key === "max_stagnation_steps"
+    value: INTEGER_REWARD_KEYS.has(key)
       ? String(state.track.reward_config[key])
       : Common.formatNumber(state.track.reward_config[key], 3),
-    step: key === "max_stagnation_steps" ? "1" : "0.01",
+    step: INTEGER_REWARD_KEYS.has(key) ? "1" : "0.01",
     onChange: (value) => {
       mutateTrack((track) => {
-        track.reward_config[key] = key === "max_stagnation_steps"
+        track.reward_config[key] = INTEGER_REWARD_KEYS.has(key)
           ? Math.max(1, Math.round(Common.toNumber(value, track.reward_config[key])))
           : Common.toNumber(value, track.reward_config[key]);
       });

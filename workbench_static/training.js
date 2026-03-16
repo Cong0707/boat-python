@@ -414,7 +414,10 @@ function renderAll() {
 }
 
 function buildActiveView() {
-  if (state.trainStatus && state.trainStatus.running && state.livePreview && state.livePreview.track) {
+  if (state.trainStatus && state.trainStatus.running) {
+    if (!state.livePreview || !state.livePreview.track) {
+      return null;
+    }
     return {
       mode: "live",
       label: "实时预览",
@@ -489,7 +492,7 @@ function renderPatch(activeView) {
     gridHeight: Number(activeView.obs && activeView.obs.grid_height) || null,
     gridWidth: Number(activeView.obs && activeView.obs.grid_width) || null,
     observationLayout: activeView.info && activeView.info.observation_layout,
-    scanMaxDistance: Number(activeView.info && activeView.info.scan_max_distance_tiles) || 30,
+    scanMaxDistance: Number(activeView.info && activeView.info.scan_max_distance_tiles) || 50,
     forwardMarkerValue: Number(activeView.info && activeView.info.scan_forward_marker_value),
     rearMarkerValue: Number(activeView.info && activeView.info.scan_rear_marker_value),
   });
@@ -623,6 +626,21 @@ function renderTrainingSummary(activeView) {
     lines.push(
       `扫描观测=${info.scan_bins ?? "-"} bins / 最大墙距 ${Common.formatMaybeNumber(info.scan_max_distance_tiles, 1)} / 前标 ${Common.formatMaybeNumber(info.scan_forward_marker_value, 0)} / 后标 ${Common.formatMaybeNumber(info.scan_rear_marker_value, 0)}`
     );
+  }
+  if (info.spin_loop_straight_limit !== undefined || info.spin_loop_curve_limit !== undefined) {
+    lines.push(
+      `转圈失败阈值=直道 ${info.spin_loop_straight_limit ?? "-"} / 弯道 ${info.spin_loop_curve_limit ?? "-"} / 当前上限 ${info.spin_loop_limit ?? "-"}`
+    );
+  }
+  if (
+    info.scan_max_distance_tiles !== undefined
+    && (
+      Number(info.scan_max_distance_tiles) !== 50
+      || Number(info.scan_forward_marker_value) !== 51
+      || Number(info.scan_rear_marker_value) !== -1
+    )
+  ) {
+    lines.push("观测常量警告=当前帧不是 50 / 51 / -1，通常说明你看到的是旧模拟器或旧回放");
   }
   lines.push(`朝向=${Common.formatMaybeNumber(boat.yaw_deg, 2)}`);
   if (activeView.mode === "live") {

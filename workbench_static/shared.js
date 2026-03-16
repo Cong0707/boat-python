@@ -3,7 +3,7 @@
 (() => {
   const DRAFT_KEY = "boat_workbench_editor_draft_v2";
   const LEGACY_DRAFT_KEYS = ["boat_workbench_editor_draft_v1"];
-  const DRAFT_FORMAT = 3;
+  const DRAFT_FORMAT = 4;
   const PATCH_TILE_COLORS = {
     ".": "#e8dcc5",
     "#": "#293038",
@@ -20,6 +20,8 @@
     stop_speed_threshold: 0.05,
     spin_penalty_scale: 0.45,
     spin_speed_threshold: 0.16,
+    spin_loop_straight_limit: 2,
+    spin_loop_curve_limit: 4,
     heading_penalty_scale: 1.2,
     heading_penalty_start_deg: 20.0,
     u_turn_penalty_scale: 1.6,
@@ -238,8 +240,8 @@
       clearPatchCanvas(ctx, canvas, options.title || "暂无扫描观测");
       return;
     }
-    const maxDistance = Math.max(1, Number(options.scanMaxDistance || 30));
-    const forwardMarkerValue = Number.isFinite(Number(options.forwardMarkerValue)) ? Number(options.forwardMarkerValue) : 31;
+    const maxDistance = Math.max(1, Number(options.scanMaxDistance || 50));
+    const forwardMarkerValue = Number.isFinite(Number(options.forwardMarkerValue)) ? Number(options.forwardMarkerValue) : 51;
     const rearMarkerValue = Number.isFinite(Number(options.rearMarkerValue)) ? Number(options.rearMarkerValue) : -1;
     const centerX = width * 0.5;
     const centerY = height * 0.5;
@@ -301,8 +303,8 @@
 
     ctx.fillStyle = "rgba(255,255,255,0.86)";
     ctx.font = "12px Consolas, monospace";
-    ctx.fillText(`前=31`, 12, 18);
-    ctx.fillText(`后=-1`, 12, 34);
+    ctx.fillText(`前=${forwardMarkerValue}`, 12, 18);
+    ctx.fillText(`后=${rearMarkerValue}`, 12, 34);
     ctx.fillText(`墙距 0-${maxDistance}`, 12, 50);
   }
 
